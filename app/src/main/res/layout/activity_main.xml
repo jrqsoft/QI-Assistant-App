@@ -9,7 +9,7 @@
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:orientation="vertical"
-        android:padding="20dp">
+        android:padding="18dp">
 
         <!-- Hero com Mascote QI -->
         <LinearLayout
@@ -17,39 +17,39 @@
             android:layout_height="wrap_content"
             android:gravity="center_horizontal"
             android:orientation="vertical"
-            android:paddingTop="8dp"
-            android:paddingBottom="16dp">
+            android:paddingTop="6dp"
+            android:paddingBottom="14dp">
 
             <ImageView
-                android:layout_width="112dp"
-                android:layout_height="112dp"
+                android:layout_width="96dp"
+                android:layout_height="96dp"
                 android:contentDescription="@string/app_name"
                 android:src="@drawable/qi_mascot_circle" />
 
             <TextView
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="10dp"
+                android:layout_marginTop="8dp"
                 android:text="@string/app_name"
                 android:textColor="@color/qi_text_primary"
-                android:textSize="26sp"
+                android:textSize="24sp"
                 android:textStyle="bold" />
 
             <TextView
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="4dp"
+                android:layout_marginTop="2dp"
                 android:gravity="center"
                 android:text="@string/app_subtitle"
                 android:textColor="@color/qi_cyan"
-                android:textSize="13sp" />
+                android:textSize="12sp" />
         </LinearLayout>
 
         <!-- Botão principal: Ativar / Desativar Botão Flutuante -->
         <Button
             android:id="@+id/btn_toggle_bubble"
             android:layout_width="match_parent"
-            android:layout_height="54dp"
+            android:layout_height="52dp"
             android:background="@drawable/bg_btn_primary"
             android:text="@string/btn_start_bubble"
             android:textAllCaps="false"
@@ -57,14 +57,14 @@
             android:textSize="16sp"
             android:textStyle="bold" />
 
-        <!-- Cartão Tamanho do QI (Cofre Flash O(1) + RAM real) -->
+        <!-- Card 1: Tamanho do QI (Cofre Flash O(1) + RAM real) -->
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="18dp"
+            android:layout_marginTop="14dp"
             android:background="@drawable/bg_card"
             android:orientation="vertical"
-            android:padding="16dp">
+            android:padding="15dp">
 
             <TextView
                 android:layout_width="wrap_content"
@@ -78,10 +78,10 @@
                 android:id="@+id/tv_lessons_count"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="8dp"
+                android:layout_marginTop="6dp"
                 android:text="0 lições no Flash · 0 seg."
                 android:textColor="@color/qi_text_primary"
-                android:textSize="18sp"
+                android:textSize="17sp"
                 android:textStyle="bold" />
 
             <ProgressBar
@@ -89,7 +89,7 @@
                 style="?android:attr/progressBarStyleHorizontal"
                 android:layout_width="match_parent"
                 android:layout_height="8dp"
-                android:layout_marginTop="10dp"
+                android:layout_marginTop="8dp"
                 android:max="100"
                 android:progress="3"
                 android:progressTint="@color/qi_cyan" />
@@ -98,7 +98,7 @@
                 android:id="@+id/tv_flash_bytes"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="8dp"
+                android:layout_marginTop="6dp"
                 android:text="Flash ativo: 0 B / 3.94 GB"
                 android:textColor="@color/qi_text_secondary"
                 android:textSize="12sp" />
@@ -107,20 +107,210 @@
                 android:id="@+id/tv_ram_metrics"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="4dp"
+                android:layout_marginTop="3dp"
                 android:text="RAM real: 0.0 MiB · Teto 1/8 RAM: -- MiB"
                 android:textColor="@color/qi_emerald"
                 android:textSize="12sp" />
         </LinearLayout>
 
-        <!-- Cartão de Permissões -->
+        <!-- Card 2: Motor Neural Local (Buscar no Repositório + Carregar / Descarregar) -->
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="14dp"
             android:background="@drawable/bg_card"
             android:orientation="vertical"
-            android:padding="16dp">
+            android:padding="15dp">
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="🧠 Motor Neural Local (Loyal 6GB / Repositório)"
+                android:textColor="@color/qi_cyan"
+                android:textSize="14sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/tv_model_runtime_status"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
+                android:text="⚪ Descarregado — rodando 100% no Flash O(1) QI"
+                android:textColor="@color/qi_emerald"
+                android:textSize="13sp"
+                android:textStyle="bold" />
+
+            <Button
+                android:id="@+id/btn_fetch_models"
+                android:layout_width="match_parent"
+                android:layout_height="38dp"
+                android:layout_marginTop="8dp"
+                android:background="@drawable/bg_btn_secondary"
+                android:text="@string/btn_fetch_models"
+                android:textAllCaps="false"
+                android:textColor="@color/qi_cyan"
+                android:textSize="12sp" />
+
+            <Spinner
+                android:id="@+id/spinner_models"
+                android:layout_width="match_parent"
+                android:layout_height="44dp"
+                android:layout_marginTop="8dp"
+                android:background="@drawable/bg_input"
+                android:paddingHorizontal="12dp" />
+
+            <TextView
+                android:id="@+id/tv_model_desc"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
+                android:textColor="@color/qi_text_secondary"
+                android:textSize="12sp" />
+
+            <ProgressBar
+                android:id="@+id/pb_model_download"
+                style="?android:attr/progressBarStyleHorizontal"
+                android:layout_width="match_parent"
+                android:layout_height="8dp"
+                android:layout_marginTop="8dp"
+                android:max="100"
+                android:progress="0"
+                android:progressTint="@color/qi_emerald"
+                android:visibility="gone" />
+
+            <TextView
+                android:id="@+id/tv_model_download_info"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:textColor="@color/qi_amber"
+                android:textSize="12sp"
+                android:visibility="gone" />
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="10dp"
+                android:orientation="horizontal">
+
+                <Button
+                    android:id="@+id/btn_download_or_delete_model"
+                    android:layout_width="0dp"
+                    android:layout_height="42dp"
+                    android:layout_weight="1"
+                    android:background="@drawable/bg_btn_secondary"
+                    android:text="@string/btn_download_model"
+                    android:textAllCaps="false"
+                    android:textColor="@color/qi_text_primary"
+                    android:textSize="13sp" />
+
+                <Button
+                    android:id="@+id/btn_load_unload_model"
+                    android:layout_width="0dp"
+                    android:layout_height="42dp"
+                    android:layout_marginStart="8dp"
+                    android:layout_weight="1.2"
+                    android:background="@drawable/bg_btn_emerald"
+                    android:text="@string/btn_load_model"
+                    android:textAllCaps="false"
+                    android:textColor="#FFFFFF"
+                    android:textSize="13sp"
+                    android:textStyle="bold" />
+            </LinearLayout>
+        </LinearLayout>
+
+        <!-- Card 3: Cérebros Certificados (QI-Certification) -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="14dp"
+            android:background="@drawable/bg_card"
+            android:orientation="vertical"
+            android:padding="15dp">
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="🏅 Cérebros Certificados (QI-Certification)"
+                android:textColor="@color/qi_amber"
+                android:textSize="14sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/tv_certs_status"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:text="Respostas carimbadas por especialistas com assinatura de commit Git direto no Flash O(1)."
+                android:textColor="@color/qi_text_secondary"
+                android:textSize="12sp" />
+
+            <Button
+                android:id="@+id/btn_fetch_certs"
+                android:layout_width="match_parent"
+                android:layout_height="38dp"
+                android:layout_marginTop="8dp"
+                android:background="@drawable/bg_btn_secondary"
+                android:text="@string/btn_fetch_certs"
+                android:textAllCaps="false"
+                android:textColor="@color/qi_amber"
+                android:textSize="12sp" />
+
+            <LinearLayout
+                android:id="@+id/cert_packs_container"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:orientation="vertical" />
+        </LinearLayout>
+
+        <!-- Card 4: Modo Infantil / Família (PIN dos Pais) -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="14dp"
+            android:background="@drawable/bg_card"
+            android:orientation="vertical"
+            android:padding="15dp">
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="🛡️ Modo Infantil / Família (PIN dos Pais)"
+                android:textColor="@color/qi_emerald"
+                android:textSize="14sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/tv_kids_status"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:text="🔓 Modo Normal. Ative o Modo Infantil para descarregar a IA generativa e permitir SOMENTE respostas certificadas no Flash."
+                android:textColor="@color/qi_text_secondary"
+                android:textSize="12sp" />
+
+            <Button
+                android:id="@+id/btn_toggle_kids_mode"
+                android:layout_width="match_parent"
+                android:layout_height="42dp"
+                android:layout_marginTop="8dp"
+                android:background="@drawable/bg_btn_secondary"
+                android:text="@string/btn_kids_enable"
+                android:textAllCaps="false"
+                android:textColor="@color/qi_emerald"
+                android:textSize="13sp"
+                android:textStyle="bold" />
+        </LinearLayout>
+
+        <!-- Card 5: Permissões -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="14dp"
+            android:background="@drawable/bg_card"
+            android:orientation="vertical"
+            android:padding="15dp">
 
             <TextView
                 android:layout_width="wrap_content"
@@ -134,13 +324,13 @@
                 android:id="@+id/tv_overlay_status"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="8dp"
+                android:layout_marginTop="6dp"
                 android:textSize="13sp" />
 
             <Button
                 android:id="@+id/btn_grant_overlay"
                 android:layout_width="match_parent"
-                android:layout_height="40dp"
+                android:layout_height="38dp"
                 android:layout_marginTop="6dp"
                 android:background="@drawable/bg_btn_secondary"
                 android:text="@string/btn_grant_overlay"
@@ -152,13 +342,13 @@
                 android:id="@+id/tv_mic_status"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="12dp"
+                android:layout_marginTop="10dp"
                 android:textSize="13sp" />
 
             <Button
                 android:id="@+id/btn_grant_mic"
                 android:layout_width="match_parent"
-                android:layout_height="40dp"
+                android:layout_height="38dp"
                 android:layout_marginTop="6dp"
                 android:background="@drawable/bg_btn_secondary"
                 android:text="@string/btn_grant_mic"
@@ -167,7 +357,7 @@
                 android:textSize="13sp" />
         </LinearLayout>
 
-        <!-- Cartão de Voz QIAU & Loyal 6GB -->
+        <!-- Card 6: Voz QIAU & Opções Avançadas -->
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
@@ -175,12 +365,12 @@
             android:layout_marginBottom="20dp"
             android:background="@drawable/bg_card"
             android:orientation="vertical"
-            android:padding="16dp">
+            android:padding="15dp">
 
             <TextView
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:text="Voz QIAU &amp; Motor Local"
+                android:text="Voz QIAU &amp; Opções Avançadas"
                 android:textColor="@color/qi_text_primary"
                 android:textSize="14sp"
                 android:textStyle="bold" />
@@ -189,7 +379,7 @@
                 android:id="@+id/switch_tts"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="10dp"
+                android:layout_marginTop="8dp"
                 android:text="Falar respostas em tempo real (QIAU -> TTS)"
                 android:textColor="@color/qi_text_primary"
                 android:textSize="13sp" />
@@ -198,7 +388,7 @@
                 android:id="@+id/switch_auto_boot"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="10dp"
+                android:layout_marginTop="8dp"
                 android:text="Iniciar botão flutuante ao ligar o celular"
                 android:textColor="@color/qi_text_primary"
                 android:textSize="13sp" />
@@ -207,22 +397,22 @@
                 android:id="@+id/switch_loyal"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="10dp"
-                android:text="Usar Loyal 6GB local (Camada 2) se estiver rodando"
-                android:textColor="@color/qi_text_primary"
-                android:textSize="13sp" />
+                android:layout_marginTop="8dp"
+                android:text="Usar servidor externo (Termux/PC) no endereço abaixo"
+                android:textColor="@color/qi_text_secondary"
+                android:textSize="12sp" />
 
             <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="10dp"
+                android:layout_marginTop="8dp"
                 android:gravity="center_vertical"
                 android:orientation="horizontal">
 
                 <EditText
                     android:id="@+id/et_loyal_url"
                     android:layout_width="0dp"
-                    android:layout_height="40dp"
+                    android:layout_height="38dp"
                     android:layout_weight="1"
                     android:background="@drawable/bg_input"
                     android:hint="http://127.0.0.1:8080"
@@ -231,19 +421,19 @@
                     android:singleLine="true"
                     android:textColor="@color/qi_text_primary"
                     android:textColorHint="@color/qi_text_secondary"
-                    android:textSize="13sp" />
+                    android:textSize="12sp" />
 
                 <Button
                     android:id="@+id/btn_save_loyal_url"
                     android:layout_width="wrap_content"
-                    android:layout_height="40dp"
+                    android:layout_height="38dp"
                     android:layout_marginStart="8dp"
                     android:background="@drawable/bg_btn_secondary"
                     android:paddingHorizontal="14dp"
                     android:text="@string/btn_save"
                     android:textAllCaps="false"
                     android:textColor="@color/qi_cyan"
-                    android:textSize="13sp" />
+                    android:textSize="12sp" />
             </LinearLayout>
         </LinearLayout>
     </LinearLayout>

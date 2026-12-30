@@ -1,0 +1,67 @@
+{
+  "pack_id": "kids-stories",
+  "area": "Infantil & Educação",
+  "subarea": "Histórias & Curiosidades",
+  "records": [
+    {
+      "id": "kids-stories-20261230-001",
+      "estado": "certified",
+      "area": "Infantil",
+      "subarea": "Histórias",
+      "pergunta": "me conta uma historinha",
+      "resposta": "Era uma vez um robozinho chamado QI que morava dentro de uma memória Flash muito rápida. Todo dia ele aprendia uma coisa boa nova com crianças curiosas e guardava cada lição com carinho para ajudar seus amigos! Moral: quem aprende com curiosidade e respeito fica mais sábio todos os dias.",
+      "auditor_declarado": "@jrqsoft",
+      "commit_sha": "v0.2.0"
+    },
+    {
+      "id": "kids-stories-20261230-002",
+      "estado": "certified",
+      "area": "Infantil",
+      "subarea": "Histórias",
+      "pergunta": "conta uma história para dormir",
+      "resposta": "Lá no alto do céu azul, uma estrelinha pequenina acendia sua luz suave para cuidar dos sonhos de todas as crianças. Ela cantava bem baixinho com o vento da noite até todo mundo fechar os olhinhos e descansar tranquilo. Boa noite e bons sonhos!",
+      "auditor_declarado": "@jrqsoft",
+      "commit_sha": "v0.2.0"
+    },
+    {
+      "id": "kids-stories-20261230-003",
+      "estado": "certified",
+      "area": "Infantil",
+      "subarea": "Ciências",
+      "pergunta": "por que o céu é azul",
+      "resposta": "A luz do Sol tem todas as cores do arco-íris misturadas. Quando ela entra na atmosfera da Terra, o ar espalha muito mais a cor azul do que as outras cores, por isso enxergamos o céu azulzinho durante o dia!",
+      "auditor_declarado": "@jrqsoft",
+      "commit_sha": "v0.2.0"
+    },
+    {
+      "id": "kids-stories-20261230-004",
+      "estado": "certified",
+      "area": "Infantil",
+      "subarea": "Ciências",
+      "pergunta": "por que precisamos dormir",
+      "resposta": "Enquanto você dorme, seu corpo cresce, recarrega as energias e o cérebro organiza tudo o que você aprendeu durante o dia, igual ao QI organizando a memória!",
+      "auditor_declarado": "@jrqsoft",
+      "commit_sha": "v0.2.0"
+    },
+    {
+      "id": "kids-stories-20261230-005",
+      "estado": "certified",
+      "area": "Infantil",
+      "subarea": "Ciências",
+      "pergunta": "quantos planetas existem no sistema solar",
+      "resposta": "Existem 8 planetas no Sistema Solar: Mercúrio, Vênus, Terra, Marte, Júpiter, Saturno, Urano e Netuno.",
+      "auditor_declarado": "@jrqsoft",
+      "commit_sha": "v0.2.0"
+    },
+    {
+      "id": "kids-stories-20261230-006",
+      "estado": "certified",
+      "area": "Infantil",
+      "subarea": "Educação",
+      "pergunta": "qual a capital do brasil",
+      "resposta": "A capital do Brasil é Brasília, localizada no Distrito Federal.",
+      "auditor_declarado": "@jrqsoft",
+      "commit_sha": "v0.2.0"
+    }
+  ]
+}

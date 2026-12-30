@@ -1,0 +1,34 @@
+{
+  "version": 1,
+  "source": "jrqsoft/QI-Certification",
+  "updated_at": "2026-12-30",
+  "packs": [
+    {
+      "id": "kids-stories",
+      "area": "Infantil & Educação",
+      "subarea": "Histórias & Curiosidades Seguras",
+      "description": "Historinhas curtas, curiosidades e respostas 100% seguras para crianças no Modo Infantil.",
+      "url": "https://raw.githubusercontent.com/jrqsoft/QI-Assistant-App/main/brain-packs/kids-stories.json",
+      "kids_safe": true,
+      "count": 6
+    },
+    {
+      "id": "math-tabuada",
+      "area": "Educação & Matemática",
+      "subarea": "Tabuada Completa (2 a 9)",
+      "description": "Tabuada certificada do 2 ao 9 pronta no Flash O(1) — funciona com 7x8, 7 x 8 e 8x7 em microssegundos!",
+      "url": "https://raw.githubusercontent.com/jrqsoft/QI-Assistant-App/main/brain-packs/math-tabuada.json",
+      "kids_safe": true,
+      "count": 36
+    },
+    {
+      "id": "dev-qi",
+      "area": "Desenvolvimento",
+      "subarea": "Arquitetura QI & Flash-as-RAM",
+      "description": "Conceitos certificados sobre Queiroz Intelligence, TiozaoDB, QIAU e certificação por commit Git.",
+      "url": "https://raw.githubusercontent.com/jrqsoft/QI-Assistant-App/main/brain-packs/dev-qi.json",
+      "kids_safe": true,
+      "count": 5
+    }
+  ]
+}

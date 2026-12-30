@@ -224,8 +224,9 @@ class QiEngine private constructor(private val appContext: Context) {
     @Keep
     fun onNativeAudioChunk(text: String, flags: Int) {
         if (suppressTtsDuringSeed) return
-        val clean = text.trim()
+        val clean = QiSafety.stripCertStampForSpeech(text)
         if (clean.isEmpty()) return
+        if (QiPrefs.isKidsModeEnabled(appContext) && !QiSafety.isSafeForFamily(clean)) return
         if (!QiPrefs.isTtsEnabled(appContext)) return
         if (!ttsReady.get()) return
 
@@ -247,10 +248,11 @@ class QiEngine private constructor(private val appContext: Context) {
 
     /**
      * Consulta em tempo real:
+     *  0. Se Modo Infantil estiver ATIVO: bloqueia conteúdo impróprio e NUNCA acorda a Camada 2!
      *  1. Camada 0 + Camada 1: busca O(1) exata (canônica) ou por contexto no Cofre Flash (+ QIAU imediato).
-     *  2. Se MISS e Loyal 6GB local estiver ativo: faz streaming SSE e dispara frase a frase via QIAU,
-     *     depois coloca o par (pergunta, resposta) na Quarentena (`staging.tdbl`) aguardando aprovação.
-     *  3. Se Loyal 6GB estiver offline/desativado: chama `nativeAsk()` para acionar o modo Ensinar.
+     *  2. Se MISS e modelo neural estiver carregado (ou endpoint externo ativo): faz streaming SSE,
+     *     dispara frase a frase via QIAU, e coloca na Quarentena (`staging.tdbl`) aguardando aprovação.
+     *  3. Se modelo estiver descarregado: chama `nativeAsk()` para acionar o modo Ensinar.
      */
     fun askRealtime(
         rawPrompt: String,
@@ -263,6 +265,24 @@ class QiEngine private constructor(private val appContext: Context) {
         ensureInitialized {
             worker.execute {
                 flushNextAudio.set(true)
+                val kidsMode = QiPrefs.isKidsModeEnabled(appContext)
+
+                if (kidsMode && !QiSafety.isSafeForFamily(prompt)) {
+                    val safeMsg = "O Modo Infantil está ativo! Vamos conversar sobre histórias, escola ou curiosidades legais?"
+                    nativeEmitAudioSentence(safeMsg, AUDIO_FLAG_FINAL)
+                    mainHandler.post {
+                        onComplete(
+                            QiResponse(
+                                prompt = prompt,
+                                answer = safeMsg,
+                                source = QiAnswerSource.QUARANTINE_MISS,
+                                latencyUs = 1L,
+                                awaitingApproval = false
+                            )
+                        )
+                    }
+                    return@execute
+                }
 
                 // 1. Tentativa no Cofre Flash (1 = O(1) exato canônico, 2 = contexto/palavras-chave)
                 val lookup = nativeLookupOnly(prompt)
@@ -273,6 +293,15 @@ class QiEngine private constructor(private val appContext: Context) {
                     val latencyUs = lookup.substring(firstBar + 1, secondBar).toLongOrNull() ?: 0L
                     val body = lookup.substring(secondBar + 1)
                     if ((code == "1" || code == "2") && body.isNotEmpty()) {
+                        if (kidsMode && !QiSafety.isSafeForFamily(body)) {
+                            val blockedMsg = "🛡️ Conteúdo bloqueado pelo Modo Infantil."
+                            mainHandler.post {
+                                onComplete(
+                                    QiResponse(prompt, blockedMsg, QiAnswerSource.QUARANTINE_MISS, latencyUs, false)
+                                )
+                            }
+                            return@execute
+                        }
                         val src = if (code == "1") QiAnswerSource.FLASH_HIT else QiAnswerSource.FLASH_CONTEXT_HIT
                         val st = readStatusSync()
                         mainHandler.post {
@@ -291,24 +320,56 @@ class QiEngine private constructor(private val appContext: Context) {
                     }
                 }
 
-                // 2. Se MISS, tenta Camada 2 local (Loyal 6GB llama-server) se habilitado
-                if (QiPrefs.isLoyalEnabled(appContext)) {
-                    val loyalUrl = QiPrefs.getLoyalUrl(appContext)
+                // Em Modo Infantil: NUNCA acorda a Camada 2 (100% determinístico no Flash Certificado!)
+                if (kidsMode) {
+                    val kidsMiss = "🛡️ Modo Infantil: ainda não tenho essa resposta certificada no Flash. Peça para um adulto baixar um pacote certificado ou me ensinar!"
+                    nativeEmitAudioSentence(kidsMiss, AUDIO_FLAG_FINAL)
+                    val st = readStatusSync()
+                    mainHandler.post {
+                        notifyStatus(st)
+                        onComplete(
+                            QiResponse(
+                                prompt = prompt,
+                                answer = kidsMiss,
+                                source = QiAnswerSource.QUARANTINE_MISS,
+                                latencyUs = 10L,
+                                awaitingApproval = false
+                            )
+                        )
+                    }
+                    return@execute
+                }
+
+                // 2. Se MISS e modelo neural estiver CARREGADO (ou servidor local habilitado), consulta Camada 2
+                val modelMgr = QiModelManager.getInstance(appContext)
+                if (modelMgr.isModelLoaded() || QiPrefs.isLoyalEnabled(appContext)) {
+                    val loyalUrl = if (modelMgr.isModelLoaded()) {
+                        QiModelManager.LOCAL_SERVER_URL
+                    } else {
+                        QiPrefs.getLoyalUrl(appContext)
+                    }
                     val t0 = System.nanoTime()
                     val streamed = tryStreamLoyal6Gb(loyalUrl, prompt, onStreamDelta)
                     if (streamed != null && streamed.isNotBlank()) {
                         val elapsedUs = (System.nanoTime() - t0) / 1000L
-                        nativeStage(prompt, streamed)
+                        val safeAnswer = if (QiSafety.isSafeForFamily(streamed)) {
+                            streamed
+                        } else {
+                            "🛡️ Resposta bloqueada pelo filtro de segurança familiar do QI."
+                        }
+                        if (safeAnswer == streamed) {
+                            nativeStage(prompt, safeAnswer)
+                        }
                         val st = readStatusSync()
                         mainHandler.post {
                             notifyStatus(st)
                             onComplete(
                                 QiResponse(
                                     prompt = prompt,
-                                    answer = streamed,
+                                    answer = safeAnswer,
                                     source = QiAnswerSource.LOYAL_STREAM,
                                     latencyUs = elapsedUs,
-                                    awaitingApproval = true
+                                    awaitingApproval = (safeAnswer == streamed)
                                 )
                             )
                         }
@@ -350,8 +411,8 @@ class QiEngine private constructor(private val appContext: Context) {
             val endpoint = URL(baseUrl.trimEnd('/') + "/v1/chat/completions")
             conn = (endpoint.openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
-                connectTimeout = 700
-                readTimeout = 45000
+                connectTimeout = 500
+                readTimeout = 90000
                 doOutput = true
                 setRequestProperty("Content-Type", "application/json; charset=utf-8")
             }
@@ -359,14 +420,14 @@ class QiEngine private constructor(private val appContext: Context) {
             val payload = JSONObject().apply {
                 put("model", "loyal")
                 put("stream", true)
-                put("temperature", 0.8)
+                put("temperature", 0.7)
                 put("top_p", 0.95)
                 put("messages", JSONArray().apply {
                     put(JSONObject().apply {
                         put("role", "system")
                         put(
                             "content",
-                            "Você é o QI (Queiroz Intelligence), assistente pessoal rodando localmente no Android. Responda em português de forma clara, direta e útil."
+                            "Você é o QI (Queiroz Intelligence), assistente pessoal local rodando no Android. Responda em português de forma clara, educada, objetiva e segura para toda a família. Nunca gere conteúdo sexual, violento ou ofensivo."
                         )
                     })
                     put(JSONObject().apply {

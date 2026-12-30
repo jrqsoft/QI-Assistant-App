@@ -12,8 +12,8 @@ android {
         applicationId = "com.jrqsoft.qi"
         minSdk = 26
         targetSdk = 35
-        versionCode = 4
-        versionName = "0.1.3-qi-overlay"
+        versionCode = 5
+        versionName = "0.2.0-qi-loyal-cert"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "x86_64")
@@ -23,6 +23,12 @@ android {
             cmake {
                 cFlags += listOf("-std=c11", "-D_GNU_SOURCE", "-O3")
             }
+        }
+    }
+
+    packaging {
+        jniLibs {
+            useLegacyPackaging = true
         }
     }
 

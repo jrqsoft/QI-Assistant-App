@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">QI Assistant</string>
-    <string name="app_subtitle">O QI é medido pelo tamanho do Flash · Sem nuvem</string>
+    <string name="app_subtitle">v0.2.0 · Flash-as-RAM · Certificação · Sem nuvem</string>
 
     <string name="notif_channel_name">Botão Flutuante QI</string>
     <string name="notif_channel_desc">Mantém o botão flutuante do assistente QI ativo sobre outros aplicativos.</string>
@@ -20,14 +20,14 @@
     <string name="main_flash_fmt">Flash ativo: %1$s / %2$s (&lt; 4 GiB)</string>
     <string name="main_ram_fmt">RAM real: %1$.1f MiB · Teto 1/8 RAM: %2$d MiB (LMK: %3$d)</string>
 
-    <string name="panel_title">QI Assistente v0.1.3</string>
+    <string name="panel_title">QI Assistente v0.2.0</string>
     <string name="panel_qi_size_fmt">%1$d lições · %2$s</string>
     <string name="badge_ready">⚡ Flash O(1) pronto</string>
     <string name="badge_listening">🎙️ Ouvindo você em tempo real...</string>
     <string name="badge_flash_hit">⚡ Flash HIT · %1$d µs</string>
     <string name="badge_flash_ctx">⚡ Flash Contexto · %1$d µs</string>
-    <string name="badge_loyal_streaming">🧠 Loyal 6GB gerando...</string>
-    <string name="badge_loyal_done">🧠 Loyal 6GB · %1$d ms (Quarentena)</string>
+    <string name="badge_loyal_streaming">🧠 Modelo local gerando...</string>
+    <string name="badge_loyal_done">🧠 Modelo local · %1$d ms (Quarentena)</string>
     <string name="badge_quarantine">🧪 Ainda não está no Flash</string>
 
     <string name="quarantine_title">🧪 Resposta em Quarentena — gravar no Flash?</string>
@@ -43,11 +43,21 @@
     <string name="btn_cancel">Cancelar</string>
     <string name="input_hint">Pergunte ou toque no microfone...</string>
 
+    <string name="btn_fetch_models">🔄 Buscar modelos no repositório</string>
+    <string name="btn_download_model">⬇️ Baixar Modelo</string>
+    <string name="btn_cancel_download">✕ Cancelar</string>
+    <string name="btn_delete_model">🗑️ Apagar</string>
+    <string name="btn_load_model">▶️ Carregar Modelo</string>
+    <string name="btn_unload_model">⏹️ Descarregar Modelo</string>
+    <string name="btn_fetch_certs">🔄 Buscar pacotes certificados</string>
+    <string name="btn_kids_enable">🛡️ Ativar Modo Infantil (PIN)</string>
+    <string name="btn_kids_disable">🔓 Desativar Modo Infantil (PIN)</string>
+
     <string name="toast_need_overlay">Libere a permissão \"Sobrepor a outros apps\" para ativar o botão flutuante do QI.</string>
     <string name="toast_need_mic">Libere a permissão de Microfone no app QI para falar em tempo real.</string>
     <string name="toast_no_stt">Reconhecimento de voz não disponível neste aparelho.</string>
     <string name="toast_perms_ok">Todas as permissões já estão liberadas!</string>
     <string name="toast_bubble_started">Botão flutuante do QI ativado! Toque nele em qualquer tela.</string>
-    <string name="toast_url_saved">Endereço Loyal 6GB salvo!</string>
+    <string name="toast_url_saved">Endereço salvo!</string>
     <string name="toast_type_answer">Digite a resposta que deseja ensinar ao QI.</string>
 </resources>

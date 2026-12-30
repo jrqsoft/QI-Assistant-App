@@ -1,0 +1,57 @@
+{
+  "pack_id": "dev-qi",
+  "area": "Desenvolvimento",
+  "subarea": "Arquitetura QI",
+  "records": [
+    {
+      "id": "dev-qi-20261230-001",
+      "estado": "certified",
+      "area": "Desenvolvimento",
+      "subarea": "Arquitetura QI",
+      "pergunta": "o que é o qi",
+      "resposta": "QI (Queiroz Intelligence) é uma arquitetura local de IA baseada em Flash-as-RAM (TiozaoDB), assinatura de prompt em 64 bits com zero push/pop e cofre transacional O(1) auditável por especialistas.",
+      "auditor_declarado": "@jrqsoft",
+      "commit_sha": "v0.2.0"
+    },
+    {
+      "id": "dev-qi-20261230-002",
+      "estado": "certified",
+      "area": "Desenvolvimento",
+      "subarea": "Arquitetura QI",
+      "pergunta": "o que é tiozaodb",
+      "resposta": "TiozaoDB é o motor de armazenamento Flash-as-RAM do QI: usa blocos alinhados em 4 KB com O_DIRECT e double buffering ping-pong para rodar modelos grandes usando uma fração mínima de RAM.",
+      "auditor_declarado": "@jrqsoft",
+      "commit_sha": "v0.2.0"
+    },
+    {
+      "id": "dev-qi-20261230-003",
+      "estado": "certified",
+      "area": "Desenvolvimento",
+      "subarea": "Arquitetura QI",
+      "pergunta": "o que é quarentena no qi",
+      "resposta": "A quarentena (staging.tdbl) é a área isolada onde respostas novas ficam aguardando validação humana antes de entrarem no cofre principal O(1). Assim o banco certificado nunca é contaminado por alucinações.",
+      "auditor_declarado": "@jrqsoft",
+      "commit_sha": "v0.2.0"
+    },
+    {
+      "id": "dev-qi-20261230-004",
+      "estado": "certified",
+      "area": "Desenvolvimento",
+      "subarea": "Certificação",
+      "pergunta": "como funciona a certificação do qi",
+      "resposta": "Cada especialista gera um registro estruturado no QI-Certification e envia via Pull Request com sua conta GitHub. O commit autenticado vira a assinatura digital eterna daquela resposta no pacote consolidado da área.",
+      "auditor_declarado": "@jrqsoft",
+      "commit_sha": "v0.2.0"
+    },
+    {
+      "id": "dev-qi-20261230-005",
+      "estado": "certified",
+      "area": "Desenvolvimento",
+      "subarea": "Áudio",
+      "pergunta": "o que é o hook qiau",
+      "resposta": "QIAU é o hook de áudio zero-copy do QI em C11: assim que uma frase completa termina em ponto, exclamação ou interrogação, ela é enviada imediatamente para o sintetizador de voz sem esperar a resposta inteira acabar.",
+      "auditor_declarado": "@jrqsoft",
+      "commit_sha": "v0.2.0"
+    }
+  ]
+}

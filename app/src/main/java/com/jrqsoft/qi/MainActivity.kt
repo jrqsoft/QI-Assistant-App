@@ -1,16 +1,23 @@
 package com.jrqsoft.qi
 
 import android.Manifest
+import android.app.AlertDialog
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.text.InputType
 import android.text.format.Formatter
+import android.view.View
+import android.widget.AdapterView
+import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.EditText
+import android.widget.LinearLayout
 import android.widget.ProgressBar
+import android.widget.Spinner
 import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
@@ -19,21 +26,44 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 
 /**
- * Tela inicial do QI Assistant App:
- *  - Configura permissões (Sobreposição, Microfone, Notificações) com 1 toque
- *  - Exibe a barra "Tamanho do QI" em tempo real (lições no Flash, bytes < 4 GiB, VmRSS real, teto 1/8 RAM)
- *  - Ativa/desativa o botão flutuante sobre a tela do Android
- *  - Permite configurar TTS QIAU, inicialização automática e endpoint local Loyal 6GB
+ * Dashboard principal do QI Assistant App v0.2.0:
+ *  - Botão flutuante sobre qualquer app
+ *  - Barra "Tamanho do QI" em tempo real (lições, bytes < 4 GiB, VmRSS, teto 1/8 RAM)
+ *  - Motor Neural Local: buscar catálogo no repositório GitHub, baixar GGUF, Carregar / Descarregar com 1 toque
+ *  - Cérebros Certificados (QI-Certification): sincronizar áreas certificadas direto no Flash O(1)
+ *  - Modo Infantil / Família protegido por PIN de 4 dígitos
  */
-class MainActivity : AppCompatActivity(), QiEngine.Listener {
+class MainActivity : AppCompatActivity(), QiEngine.Listener, QiModelManager.Listener {
 
     private lateinit var engine: QiEngine
+    private lateinit var modelManager: QiModelManager
 
+    // Flash / RAM metrics
     private lateinit var tvLessonsCount: TextView
     private lateinit var tvFlashBytes: TextView
     private lateinit var tvRamMetrics: TextView
     private lateinit var pbQiSize: ProgressBar
 
+    // Neural model loader / unloader
+    private lateinit var tvModelRuntimeStatus: TextView
+    private lateinit var btnFetchModels: Button
+    private lateinit var spinnerModels: Spinner
+    private lateinit var tvModelDesc: TextView
+    private lateinit var pbModelDownload: ProgressBar
+    private lateinit var tvModelDownloadInfo: TextView
+    private lateinit var btnDownloadOrDeleteModel: Button
+    private lateinit var btnLoadUnloadModel: Button
+
+    // Certified brain packs
+    private lateinit var tvCertsStatus: TextView
+    private lateinit var btnFetchCerts: Button
+    private lateinit var certPacksContainer: LinearLayout
+
+    // Kids mode PIN
+    private lateinit var tvKidsStatus: TextView
+    private lateinit var btnToggleKidsMode: Button
+
+    // Permissions & general settings
     private lateinit var tvOverlayStatus: TextView
     private lateinit var tvMicStatus: TextView
     private lateinit var btnGrantOverlay: Button
@@ -46,6 +76,10 @@ class MainActivity : AppCompatActivity(), QiEngine.Listener {
     private lateinit var etLoyalUrl: EditText
     private lateinit var btnSaveLoyalUrl: Button
 
+    private var currentModels: List<QiModelSpec> = emptyList()
+    private var selectedModel: QiModelSpec? = null
+    private var isDownloadingNow: Boolean = false
+
     private val permissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
             refreshPermissionsUi()
@@ -56,25 +90,31 @@ class MainActivity : AppCompatActivity(), QiEngine.Listener {
         setContentView(R.layout.activity_main)
 
         engine = QiEngine.getInstance(this)
+        modelManager = QiModelManager.getInstance(this)
+
         engine.addListener(this)
+        modelManager.addListener(this)
         engine.ensureInitialized()
 
         bindViews()
         setupListeners()
-        refreshPermissionsUi()
-        refreshBubbleButtonUi()
-        engine.refreshStatus()
+        populateModelSpinner(modelManager.catalog)
+        refreshAllUi()
+
+        // Busca silenciosamente o catálogo atualizado no repositório
+        modelManager.fetchCatalogFromRepo()
+        fetchCertifiedPacks(silent = true)
     }
 
     override fun onResume() {
         super.onResume()
-        refreshPermissionsUi()
-        refreshBubbleButtonUi()
+        refreshAllUi()
         engine.refreshStatus()
     }
 
     override fun onDestroy() {
         engine.removeListener(this)
+        modelManager.removeListener(this)
         super.onDestroy()
     }
 
@@ -83,6 +123,22 @@ class MainActivity : AppCompatActivity(), QiEngine.Listener {
         tvFlashBytes = findViewById(R.id.tv_flash_bytes)
         tvRamMetrics = findViewById(R.id.tv_ram_metrics)
         pbQiSize = findViewById(R.id.pb_qi_size)
+
+        tvModelRuntimeStatus = findViewById(R.id.tv_model_runtime_status)
+        btnFetchModels = findViewById(R.id.btn_fetch_models)
+        spinnerModels = findViewById(R.id.spinner_models)
+        tvModelDesc = findViewById(R.id.tv_model_desc)
+        pbModelDownload = findViewById(R.id.pb_model_download)
+        tvModelDownloadInfo = findViewById(R.id.tv_model_download_info)
+        btnDownloadOrDeleteModel = findViewById(R.id.btn_download_or_delete_model)
+        btnLoadUnloadModel = findViewById(R.id.btn_load_unload_model)
+
+        tvCertsStatus = findViewById(R.id.tv_certs_status)
+        btnFetchCerts = findViewById(R.id.btn_fetch_certs)
+        certPacksContainer = findViewById(R.id.cert_packs_container)
+
+        tvKidsStatus = findViewById(R.id.tv_kids_status)
+        btnToggleKidsMode = findViewById(R.id.btn_toggle_kids_mode)
 
         tvOverlayStatus = findViewById(R.id.tv_overlay_status)
         tvMicStatus = findViewById(R.id.tv_mic_status)
@@ -103,6 +159,90 @@ class MainActivity : AppCompatActivity(), QiEngine.Listener {
     }
 
     private fun setupListeners() {
+        btnFetchModels.setOnClickListener {
+            tvModelRuntimeStatus.text = "🔄 Consultando models/manifest.json no GitHub..."
+            modelManager.fetchCatalogFromRepo { models, fromNet ->
+                Toast.makeText(
+                    this,
+                    if (fromNet) "Catálogo atualizado (${models.size} modelos)!"
+                    else "Usando catálogo offline (${models.size} modelos).",
+                    Toast.LENGTH_SHORT
+                ).show()
+                refreshModelControlsUi()
+            }
+        }
+
+        spinnerModels.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                val spec = currentModels.getOrNull(position) ?: return
+                selectedModel = spec
+                QiPrefs.setSelectedModelId(this@MainActivity, spec.id)
+                refreshModelControlsUi()
+            }
+
+            override fun onNothingSelected(parent: AdapterView<*>?) {}
+        }
+
+        btnDownloadOrDeleteModel.setOnClickListener {
+            val spec = selectedModel ?: return@setOnClickListener
+            if (isDownloadingNow) {
+                modelManager.cancelDownload()
+                return@setOnClickListener
+            }
+            if (modelManager.isDownloaded(spec)) {
+                AlertDialog.Builder(this)
+                    .setTitle("Apagar modelo local?")
+                    .setMessage("Deseja apagar ${spec.name} do armazenamento do celular para liberar espaço?")
+                    .setPositiveButton("Apagar") { _, _ ->
+                        modelManager.deleteModelFile(spec)
+                        Toast.makeText(this, "Modelo removido.", Toast.LENGTH_SHORT).show()
+                        refreshModelControlsUi()
+                    }
+                    .setNegativeButton("Cancelar", null)
+                    .show()
+            } else {
+                isDownloadingNow = true
+                pbModelDownload.visibility = View.VISIBLE
+                pbModelDownload.progress = 0
+                tvModelDownloadInfo.visibility = View.VISIBLE
+                tvModelDownloadInfo.text = "Iniciando download de ${spec.filename}..."
+                btnDownloadOrDeleteModel.text = getString(R.string.btn_cancel_download)
+                modelManager.startDownload(spec)
+            }
+        }
+
+        btnLoadUnloadModel.setOnClickListener {
+            val spec = selectedModel ?: return@setOnClickListener
+            if (modelManager.runtimeState == ModelRuntimeState.LOADED ||
+                modelManager.runtimeState == ModelRuntimeState.LOADING
+            ) {
+                modelManager.unloadModel()
+                Toast.makeText(this, "Descarregando modelo... voltando 100% ao Flash O(1) QI.", Toast.LENGTH_SHORT).show()
+            } else {
+                if (QiPrefs.isKidsModeEnabled(this)) {
+                    Toast.makeText(
+                        this,
+                        "Desative o Modo Infantil (com PIN) para carregar um modelo generativo.",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    return@setOnClickListener
+                }
+                if (!modelManager.isDownloaded(spec)) {
+                    Toast.makeText(this, "Baixe o modelo ${spec.name} primeiro!", Toast.LENGTH_SHORT).show()
+                    return@setOnClickListener
+                }
+                modelManager.loadModel(spec)
+            }
+        }
+
+        btnFetchCerts.setOnClickListener {
+            fetchCertifiedPacks(silent = false)
+        }
+
+        btnToggleKidsMode.setOnClickListener {
+            handleKidsModeToggle()
+        }
+
         btnGrantOverlay.setOnClickListener {
             val intent = Intent(
                 Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
@@ -164,6 +304,11 @@ class MainActivity : AppCompatActivity(), QiEngine.Listener {
         }
 
         switchLoyal.setOnCheckedChangeListener { _, checked ->
+            if (checked && QiPrefs.isKidsModeEnabled(this)) {
+                switchLoyal.isChecked = false
+                Toast.makeText(this, "Modo Infantil bloqueia servidores generativos.", Toast.LENGTH_SHORT).show()
+                return@setOnCheckedChangeListener
+            }
             QiPrefs.setLoyalEnabled(this, checked)
         }
 
@@ -175,6 +320,254 @@ class MainActivity : AppCompatActivity(), QiEngine.Listener {
             val url = etLoyalUrl.text?.toString()?.trim().orEmpty()
             QiPrefs.setLoyalUrl(this, url)
             Toast.makeText(this, R.string.toast_url_saved, Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun populateModelSpinner(models: List<QiModelSpec>) {
+        currentModels = models
+        val labels = models.map { m ->
+            val sizeLabel = Formatter.formatShortFileSize(this, m.sizeBytes)
+            val dlTag = if (modelManager.isDownloaded(m)) " ✓" else ""
+            "${m.name} ($sizeLabel)$dlTag"
+        }
+        val adapter = ArrayAdapter(this, android.R.layout.simple_spinner_item, labels).apply {
+            setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+        }
+        spinnerModels.adapter = adapter
+
+        val savedId = QiPrefs.getSelectedModelId(this)
+        val idx = models.indexOfFirst { it.id == savedId }.takeIf { it >= 0 } ?: 0
+        if (models.isNotEmpty()) {
+            spinnerModels.setSelection(idx, false)
+            selectedModel = models[idx]
+        }
+        refreshModelControlsUi()
+    }
+
+    private fun refreshAllUi() {
+        refreshPermissionsUi()
+        refreshBubbleButtonUi()
+        refreshModelControlsUi()
+        refreshKidsModeUi()
+    }
+
+    private fun refreshModelControlsUi() {
+        val state = modelManager.runtimeState
+        tvModelRuntimeStatus.text = modelManager.statusDetail
+        tvModelRuntimeStatus.setTextColor(
+            ContextCompat.getColor(
+                this,
+                when (state) {
+                    ModelRuntimeState.LOADED -> R.color.qi_emerald
+                    ModelRuntimeState.LOADING -> R.color.qi_amber
+                    ModelRuntimeState.ERROR -> R.color.qi_danger
+                    ModelRuntimeState.UNLOADED -> R.color.qi_text_secondary
+                }
+            )
+        )
+
+        val spec = selectedModel
+        if (spec != null) {
+            val downloaded = modelManager.isDownloaded(spec)
+            val sizeStr = Formatter.formatShortFileSize(this, spec.sizeBytes)
+            val binOk = modelManager.isServerBinaryBundled()
+            val binNote = if (binOk) "Motor ARM64 embutido ✓" else "Motor ARM64 ausente neste ABI"
+            tvModelDesc.text = "${spec.description}\nArquivo: ${spec.filename} ($sizeStr) · ${if (downloaded) "Baixado ✓" else "Não baixado"} · $binNote"
+
+            if (!isDownloadingNow) {
+                btnDownloadOrDeleteModel.text = if (downloaded) {
+                    getString(R.string.btn_delete_model)
+                } else {
+                    getString(R.string.btn_download_model)
+                }
+            }
+
+            if (state == ModelRuntimeState.LOADED || state == ModelRuntimeState.LOADING) {
+                btnLoadUnloadModel.text = getString(R.string.btn_unload_model)
+                btnLoadUnloadModel.setBackgroundResource(R.drawable.bg_btn_danger)
+                btnLoadUnloadModel.isEnabled = true
+            } else {
+                btnLoadUnloadModel.text = getString(R.string.btn_load_model)
+                btnLoadUnloadModel.setBackgroundResource(
+                    if (downloaded && !QiPrefs.isKidsModeEnabled(this)) R.drawable.bg_btn_emerald
+                    else R.drawable.bg_btn_secondary
+                )
+                btnLoadUnloadModel.isEnabled = downloaded && !QiPrefs.isKidsModeEnabled(this)
+            }
+        }
+    }
+
+    private fun fetchCertifiedPacks(silent: Boolean) {
+        if (!silent) {
+            tvCertsStatus.text = "🔄 Buscando pacotes certificados no GitHub..."
+        }
+        QiCertSync.fetchAvailablePacks { packs, summary ->
+            tvCertsStatus.text = summary
+            renderCertPacks(packs)
+        }
+    }
+
+    private fun renderCertPacks(packs: List<QiCertPack>) {
+        certPacksContainer.removeAllViews()
+        for (pack in packs) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                setPadding(dp(10), dp(8), dp(10), dp(8))
+                setBackgroundResource(R.drawable.bg_input)
+                val lp = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(6) }
+                layoutParams = lp
+            }
+
+            val col = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            }
+
+            val kidsTag = if (pack.kidsSafe) " 🛡️" else ""
+            val tvTitle = TextView(this).apply {
+                text = "🏅 ${pack.area}$kidsTag"
+                textSize = 13f
+                setTextColor(ContextCompat.getColor(this@MainActivity, R.color.qi_text_primary))
+            }
+            val tvSub = TextView(this).apply {
+                text = "${pack.subarea} (${pack.count} lições)"
+                textSize = 11f
+                setTextColor(ContextCompat.getColor(this@MainActivity, R.color.qi_text_secondary))
+            }
+            col.addView(tvTitle)
+            col.addView(tvSub)
+
+            val btnImport = Button(this).apply {
+                text = "⬇️ Importar"
+                textSize = 12f
+                isAllCaps = false
+                setTextColor(ContextCompat.getColor(this@MainActivity, R.color.qi_bg))
+                setBackgroundResource(R.drawable.bg_btn_primary)
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    dp(34)
+                ).apply { marginStart = dp(8) }
+                setPadding(dp(12), 0, dp(12), 0)
+                setOnClickListener {
+                    isEnabled = false
+                    text = "Importando..."
+                    QiCertSync.syncPackIntoFlash(this@MainActivity, pack) { res ->
+                        isEnabled = true
+                        if (res.error != null) {
+                            text = "⬇️ Importar"
+                            Toast.makeText(this@MainActivity, res.error, Toast.LENGTH_LONG).show()
+                        } else {
+                            text = "✓ ${res.importedCount} no Flash"
+                            Toast.makeText(
+                                this@MainActivity,
+                                "🏅 ${res.importedCount} lições de ${pack.area} gravadas no Flash O(1)!",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        }
+                    }
+                }
+            }
+
+            row.addView(col)
+            row.addView(btnImport)
+            certPacksContainer.addView(row)
+        }
+    }
+
+    private fun handleKidsModeToggle() {
+        val enabled = QiPrefs.isKidsModeEnabled(this)
+        if (!enabled) {
+            if (!QiPrefs.hasKidsPin(this)) {
+                promptCreatePin { pin ->
+                    QiPrefs.setKidsPin(this, pin)
+                    activateKidsMode()
+                }
+            } else {
+                activateKidsMode()
+            }
+        } else {
+            promptVerifyPin {
+                QiPrefs.setKidsModeEnabled(this, false)
+                Toast.makeText(this, "🔓 Modo Infantil desativado.", Toast.LENGTH_SHORT).show()
+                refreshKidsModeUi()
+                refreshModelControlsUi()
+            }
+        }
+    }
+
+    private fun activateKidsMode() {
+        QiPrefs.setKidsModeEnabled(this, true)
+        QiPrefs.setLoyalEnabled(this, false)
+        switchLoyal.isChecked = false
+        modelManager.unloadModel()
+        Toast.makeText(
+            this,
+            "🛡️ Modo Infantil ATIVO! Modelo descarregado — somente respostas certificadas no Flash.",
+            Toast.LENGTH_LONG
+        ).show()
+        refreshKidsModeUi()
+        refreshModelControlsUi()
+    }
+
+    private fun promptCreatePin(onPinSet: (String) -> Unit) {
+        val input = EditText(this).apply {
+            hint = "Digite um PIN de 4 dígitos"
+            inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD
+        }
+        AlertDialog.Builder(this)
+            .setTitle("🛡️ Criar PIN dos Pais")
+            .setMessage("Esse PIN será exigido para sair do Modo Infantil.")
+            .setView(input)
+            .setPositiveButton("Ativar") { _, _ ->
+                val pin = input.text?.toString()?.trim().orEmpty()
+                if (pin.length < 4) {
+                    Toast.makeText(this, "Use pelo menos 4 dígitos no PIN.", Toast.LENGTH_SHORT).show()
+                } else {
+                    onPinSet(pin)
+                }
+            }
+            .setNegativeButton("Cancelar", null)
+            .show()
+    }
+
+    private fun promptVerifyPin(onVerified: () -> Unit) {
+        val input = EditText(this).apply {
+            hint = "PIN dos pais"
+            inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD
+        }
+        AlertDialog.Builder(this)
+            .setTitle("🔓 PIN dos Pais")
+            .setMessage("Digite o PIN para desativar o Modo Infantil.")
+            .setView(input)
+            .setPositiveButton("Confirmar") { _, _ ->
+                val pin = input.text?.toString()?.trim().orEmpty()
+                if (QiPrefs.verifyKidsPin(this, pin)) {
+                    onVerified()
+                } else {
+                    Toast.makeText(this, "PIN incorreto!", Toast.LENGTH_SHORT).show()
+                }
+            }
+            .setNegativeButton("Cancelar", null)
+            .show()
+    }
+
+    private fun refreshKidsModeUi() {
+        val kids = QiPrefs.isKidsModeEnabled(this)
+        if (kids) {
+            tvKidsStatus.text = "🛡️ MODO INFANTIL ATIVO — IA generativa bloqueada. Somente Flash Certificado!"
+            tvKidsStatus.setTextColor(ContextCompat.getColor(this, R.color.qi_emerald))
+            btnToggleKidsMode.text = getString(R.string.btn_kids_disable)
+            btnToggleKidsMode.setBackgroundResource(R.drawable.bg_btn_emerald)
+            btnToggleKidsMode.setTextColor(0xFFFFFFFF.toInt())
+        } else {
+            tvKidsStatus.text = "🔓 Modo Normal. Ative o Modo Infantil para descarregar a IA generativa e permitir SOMENTE respostas certificadas no Flash."
+            tvKidsStatus.setTextColor(ContextCompat.getColor(this, R.color.qi_text_secondary))
+            btnToggleKidsMode.text = getString(R.string.btn_kids_enable)
+            btnToggleKidsMode.setBackgroundResource(R.drawable.bg_btn_secondary)
+            btnToggleKidsMode.setTextColor(ContextCompat.getColor(this, R.color.qi_emerald))
         }
     }
 
@@ -206,6 +599,7 @@ class MainActivity : AppCompatActivity(), QiEngine.Listener {
         }
     }
 
+    // ---- QiEngine.Listener ----
     override fun onStatusChanged(status: QiStatus) {
         tvLessonsCount.text = getString(R.string.main_lessons_fmt, status.committedRecords, status.segmentCount)
         val used = Formatter.formatShortFileSize(this, status.activeSegBytes)
@@ -221,4 +615,42 @@ class MainActivity : AppCompatActivity(), QiEngine.Listener {
         )
         pbQiSize.progress = status.fillPercent.coerceAtLeast(if (status.committedRecords > 0) 3 else 0)
     }
+
+    // ---- QiModelManager.Listener ----
+    override fun onRuntimeStateChanged(state: ModelRuntimeState, loadedModel: QiModelSpec?, detail: String) {
+        refreshModelControlsUi()
+        engine.refreshStatus()
+    }
+
+    override fun onDownloadProgress(progress: ModelDownloadProgress) {
+        if (progress.active) {
+            isDownloadingNow = true
+            pbModelDownload.visibility = View.VISIBLE
+            pbModelDownload.progress = progress.percent
+            tvModelDownloadInfo.visibility = View.VISIBLE
+            val dlStr = Formatter.formatShortFileSize(this, progress.downloadedBytes)
+            val totStr = Formatter.formatShortFileSize(this, progress.totalBytes)
+            tvModelDownloadInfo.text = "Baixando... ${progress.percent}% ($dlStr / $totStr)"
+            btnDownloadOrDeleteModel.text = getString(R.string.btn_cancel_download)
+        } else {
+            isDownloadingNow = false
+            pbModelDownload.visibility = View.GONE
+            if (progress.error != null) {
+                tvModelDownloadInfo.visibility = View.VISIBLE
+                tvModelDownloadInfo.text = "⚠️ ${progress.error}"
+            } else {
+                tvModelDownloadInfo.visibility = View.VISIBLE
+                tvModelDownloadInfo.text = "✅ Download concluído! Toque em 'Carregar Modelo'."
+                populateModelSpinner(modelManager.catalog)
+            }
+            refreshModelControlsUi()
+        }
+    }
+
+    override fun onCatalogUpdated(models: List<QiModelSpec>, fromNetwork: Boolean) {
+        populateModelSpinner(models)
+    }
+
+    private fun dp(value: Int): Int =
+        (value * resources.displayMetrics.density).toInt()
 }

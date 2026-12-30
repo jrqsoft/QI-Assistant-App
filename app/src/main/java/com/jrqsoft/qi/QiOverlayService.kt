@@ -559,7 +559,8 @@ class QiOverlayService : Service(), QiEngine.Listener {
 
     private data class ChatBubbleViews(
         val badge: TextView?,
-        val body: TextView
+        val body: TextView,
+        val stamp: TextView?
     )
 
     private fun refreshPanelLayout() {
@@ -591,6 +592,10 @@ class QiOverlayService : Service(), QiEngine.Listener {
     }
 
     private fun showActionBarForResponse(source: QiAnswerSource) {
+        if (QiPrefs.isKidsModeEnabled(this)) {
+            hideActionAndTeachBars()
+            return
+        }
         teachBox?.visibility = View.GONE
         scrollChat?.layoutParams = scrollChat?.layoutParams?.apply {
             height = dp(135)
@@ -631,14 +636,19 @@ class QiOverlayService : Service(), QiEngine.Listener {
             rawPrompt = prompt,
             onStreamDelta = { partial ->
                 if (currentSeq != askSeq) return@askRealtime
-                placeholder.badge?.text = "🧠 LOYAL 6GB"
+                placeholder.badge?.text = "🧠 MODELO LOCAL"
                 activeStreamTextView?.text = partial
                 tvPanelLatency?.text = getString(R.string.badge_loyal_streaming)
                 scrollChatToBottom()
             },
             onComplete = { resp ->
                 if (currentSeq != askSeq) return@askRealtime
-                placeholder.body.text = resp.answer
+                val (cleanBody, certStamp) = QiSafety.splitAnswerAndStamp(resp.answer)
+                placeholder.body.text = cleanBody
+                if (certStamp != null) {
+                    placeholder.stamp?.text = certStamp
+                    placeholder.stamp?.visibility = View.VISIBLE
+                }
                 if (activeStreamTextView === placeholder.body) {
                     activeStreamTextView = null
                 }
@@ -646,13 +656,13 @@ class QiOverlayService : Service(), QiEngine.Listener {
                 when (resp.source) {
                     QiAnswerSource.FLASH_HIT -> {
                         val badgeText = getString(R.string.badge_flash_hit, resp.latencyUs)
-                        tvPanelLatency?.text = badgeText
+                        tvPanelLatency?.text = if (QiPrefs.isKidsModeEnabled(this)) "🛡️ $badgeText" else badgeText
                         placeholder.badge?.text = badgeText
                         placeholder.badge?.setTextColor(ContextCompat.getColor(this, R.color.qi_emerald))
                     }
                     QiAnswerSource.FLASH_CONTEXT_HIT -> {
                         val badgeText = getString(R.string.badge_flash_ctx, resp.latencyUs)
-                        tvPanelLatency?.text = badgeText
+                        tvPanelLatency?.text = if (QiPrefs.isKidsModeEnabled(this)) "🛡️ $badgeText" else badgeText
                         placeholder.badge?.text = badgeText
                         placeholder.badge?.setTextColor(ContextCompat.getColor(this, R.color.qi_cyan))
                     }
@@ -664,7 +674,11 @@ class QiOverlayService : Service(), QiEngine.Listener {
                         placeholder.badge?.setTextColor(ContextCompat.getColor(this, R.color.qi_cyan))
                     }
                     QiAnswerSource.QUARANTINE_MISS -> {
-                        val badgeText = getString(R.string.badge_quarantine)
+                        val badgeText = if (QiPrefs.isKidsModeEnabled(this)) {
+                            "🛡️ Modo Infantil (Só Flash Certificado)"
+                        } else {
+                            getString(R.string.badge_quarantine)
+                        }
                         tvPanelLatency?.text = badgeText
                         placeholder.badge?.text = badgeText
                         placeholder.badge?.setTextColor(ContextCompat.getColor(this, R.color.qi_amber))
@@ -677,7 +691,7 @@ class QiOverlayService : Service(), QiEngine.Listener {
     }
 
     private fun appendBubble(isUser: Boolean, text: String, badge: String?): ChatBubbleViews {
-        val container = chatContainer ?: return ChatBubbleViews(null, TextView(this))
+        val container = chatContainer ?: return ChatBubbleViews(null, TextView(this), null)
         val wrapper = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             val lp = LinearLayout.LayoutParams(
@@ -712,9 +726,22 @@ class QiOverlayService : Service(), QiEngine.Listener {
             maxWidth = dp(280)
         }
         wrapper.addView(tvBody)
+
+        var tvStamp: TextView? = null
+        if (!isUser) {
+            tvStamp = TextView(this).apply {
+                textSize = 10.5f
+                setTextColor(ContextCompat.getColor(this@QiOverlayService, R.color.qi_amber))
+                setPadding(0, dp(4), 0, 0)
+                maxWidth = dp(280)
+                visibility = View.GONE
+            }
+            wrapper.addView(tvStamp)
+        }
+
         container.addView(wrapper)
         scrollChatToBottom()
-        return ChatBubbleViews(tvBadge, tvBody)
+        return ChatBubbleViews(tvBadge, tvBody, tvStamp)
     }
 
     private fun appendSystemBadge(text: String) {
