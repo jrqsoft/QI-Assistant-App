@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.QiAssistant" parent="Theme.AppCompat.NoActionBar">
+        <item name="colorPrimary">@color/qi_cyan</item>
+        <item name="colorPrimaryDark">@color/qi_bg</item>
+        <item name="colorAccent">@color/qi_cyan</item>
+        <item name="android:windowBackground">@color/qi_bg</item>
+        <item name="android:statusBarColor">@color/qi_bg</item>
+        <item name="android:navigationBarColor">@color/qi_bg</item>
+        <item name="android:textColorPrimary">@color/qi_text_primary</item>
+        <item name="android:textColorSecondary">@color/qi_text_secondary</item>
+    </style>
+</resources>

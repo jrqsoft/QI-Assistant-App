@@ -1,0 +1,782 @@
+package com.jrqsoft.qi
+
+import android.Manifest
+import android.animation.ValueAnimator
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
+import android.graphics.PixelFormat
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.provider.Settings
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
+import android.text.format.Formatter
+import android.view.Gravity
+import android.view.KeyEvent
+import android.view.LayoutInflater
+import android.view.MotionEvent
+import android.view.View
+import android.view.ViewConfiguration
+import android.view.WindowManager
+import android.view.animation.DecelerateInterpolator
+import android.view.inputmethod.EditorInfo
+import android.widget.Button
+import android.widget.EditText
+import android.widget.ImageButton
+import android.widget.LinearLayout
+import android.widget.ProgressBar
+import android.widget.ScrollView
+import android.widget.TextView
+import android.widget.Toast
+import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
+import kotlin.math.abs
+
+/**
+ * Foreground Service responsável pelo botão flutuante do QI sobre qualquer app do Android
+ * e pelo painel de interação em tempo real (Voz pt-BR + Texto + Quarentena + Ensinar).
+ */
+class QiOverlayService : Service(), QiEngine.Listener {
+
+    companion object {
+        const val ACTION_START = "com.jrqsoft.qi.action.START"
+        const val ACTION_STOP = "com.jrqsoft.qi.action.STOP"
+        const val ACTION_OPEN_PANEL = "com.jrqsoft.qi.action.OPEN_PANEL"
+
+        private const val CHANNEL_ID = "qi_overlay_channel"
+        private const val NOTIFICATION_ID = 1064
+
+        @Volatile
+        var isRunning: Boolean = false
+            private set
+
+        fun start(context: Context) {
+            val intent = Intent(context, QiOverlayService::class.java).apply {
+                action = ACTION_START
+            }
+            ContextCompat.startForegroundService(context, intent)
+        }
+
+        fun stop(context: Context) {
+            val intent = Intent(context, QiOverlayService::class.java).apply {
+                action = ACTION_STOP
+            }
+            context.startService(intent)
+        }
+    }
+
+    private lateinit var windowManager: WindowManager
+    private lateinit var engine: QiEngine
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    // Views do overlay
+    private var bubbleView: View? = null
+    private var bubbleParams: WindowManager.LayoutParams? = null
+    private var bubbleStatusDot: View? = null
+    private var bubbleRing: View? = null
+
+    private var dismissView: View? = null
+    private var dismissParams: WindowManager.LayoutParams? = null
+
+    private var panelView: View? = null
+    private var panelParams: WindowManager.LayoutParams? = null
+
+    // Controles do painel flutuante
+    private var tvPanelQiSize: TextView? = null
+    private var tvPanelLatency: TextView? = null
+    private var pbPanelFlash: ProgressBar? = null
+    private var scrollChat: ScrollView? = null
+    private var chatContainer: LinearLayout? = null
+    private var quarantineBar: LinearLayout? = null
+    private var teachBox: LinearLayout? = null
+    private var tvTeachPrompt: TextView? = null
+    private var etTeachAnswer: EditText? = null
+    private var etInput: EditText? = null
+    private var btnMic: ImageButton? = null
+    private var btnMute: ImageButton? = null
+
+    private var speechRecognizer: SpeechRecognizer? = null
+    private var isListening = false
+    private var isSpeaking = false
+    private var isPanelOpen = false
+    private var lastPrompt: String = ""
+    private var activeStreamTextView: TextView? = null
+    private var latestStatus: QiStatus? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
+        engine = QiEngine.getInstance(this)
+        engine.addListener(this)
+        engine.ensureInitialized()
+
+        createNotificationChannel()
+        startForegroundSafe()
+
+        if (!Settings.canDrawOverlays(this)) {
+            Toast.makeText(this, R.string.toast_need_overlay, Toast.LENGTH_LONG).show()
+            stopSelf()
+            return
+        }
+
+        isRunning = true
+        setupDismissTarget()
+        setupFloatingBubble()
+        engine.refreshStatus()
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_STOP -> {
+                stopSelf()
+                return START_NOT_STICKY
+            }
+            ACTION_OPEN_PANEL -> {
+                mainHandler.post { openPanel(startVoice = false) }
+            }
+        }
+        return START_STICKY
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onDestroy() {
+        isRunning = false
+        stopVoiceListening()
+        engine.removeListener(this)
+        engine.stopSpeaking()
+        removeViewSafe(panelView)
+        removeViewSafe(bubbleView)
+        removeViewSafe(dismissView)
+        panelView = null
+        bubbleView = null
+        dismissView = null
+        super.onDestroy()
+    }
+
+    private fun startForegroundSafe() {
+        val notification = buildNotification()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            startForeground(
+                NOTIFICATION_ID,
+                notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+            )
+        } else {
+            startForeground(NOTIFICATION_ID, notification)
+        }
+    }
+
+    private fun createNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val mgr = getSystemService(NotificationManager::class.java)
+            val channel = NotificationChannel(
+                CHANNEL_ID,
+                getString(R.string.notif_channel_name),
+                NotificationManager.IMPORTANCE_LOW
+            ).apply {
+                description = getString(R.string.notif_channel_desc)
+                setShowBadge(false)
+            }
+            mgr.createNotificationChannel(channel)
+        }
+    }
+
+    private fun buildNotification(): Notification {
+        val openAppIntent = PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val openPanelIntent = PendingIntent.getService(
+            this,
+            1,
+            Intent(this, QiOverlayService::class.java).apply { action = ACTION_OPEN_PANEL },
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val stopIntent = PendingIntent.getService(
+            this,
+            2,
+            Intent(this, QiOverlayService::class.java).apply { action = ACTION_STOP },
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_qi_notif)
+            .setContentTitle(getString(R.string.notif_title))
+            .setContentText(getString(R.string.notif_text))
+            .setOngoing(true)
+            .setContentIntent(openAppIntent)
+            .addAction(0, getString(R.string.action_open_assistant), openPanelIntent)
+            .addAction(0, getString(R.string.action_stop), stopIntent)
+            .build()
+    }
+
+    private fun overlayWindowType(): Int =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+        } else {
+            @Suppress("DEPRECATION")
+            WindowManager.LayoutParams.TYPE_PHONE
+        }
+
+    private fun setupDismissTarget() {
+        val inflater = LayoutInflater.from(this)
+        val view = inflater.inflate(R.layout.overlay_dismiss, null)
+        view.visibility = View.GONE
+        val params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            overlayWindowType(),
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+            y = dp(36)
+        }
+        windowManager.addView(view, params)
+        dismissView = view
+        dismissParams = params
+    }
+
+    private fun setupFloatingBubble() {
+        val inflater = LayoutInflater.from(this)
+        val view = inflater.inflate(R.layout.overlay_bubble, null)
+        bubbleStatusDot = view.findViewById(R.id.bubble_status_dot)
+        bubbleRing = view.findViewById(R.id.bubble_ring)
+
+        val dm = resources.displayMetrics
+        val params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            overlayWindowType(),
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = dm.widthPixels - dp(76)
+            y = (dm.heightPixels * 0.32f).toInt()
+        }
+
+        val touchSlop = ViewConfiguration.get(this).scaledTouchSlop
+        var initX = 0
+        var initY = 0
+        var touchX = 0f
+        var touchY = 0f
+        var moved = false
+        var longPressTriggered = false
+
+        val longPressRunnable = Runnable {
+            if (!moved) {
+                longPressTriggered = true
+                openPanel(startVoice = true)
+            }
+        }
+
+        view.setOnTouchListener { _, event ->
+            when (event.action) {
+                MotionEvent.ACTION_DOWN -> {
+                    initX = params.x
+                    initY = params.y
+                    touchX = event.rawX
+                    touchY = event.rawY
+                    moved = false
+                    longPressTriggered = false
+                    mainHandler.postDelayed(longPressRunnable, 480L)
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = (event.rawX - touchX).toInt()
+                    val dy = (event.rawY - touchY).toInt()
+                    if (!moved && (abs(dx) > touchSlop || abs(dy) > touchSlop)) {
+                        moved = true
+                        mainHandler.removeCallbacks(longPressRunnable)
+                        dismissView?.visibility = View.VISIBLE
+                    }
+                    if (moved) {
+                        params.x = initX + dx
+                        params.y = initY + dy
+                        updateViewSafe(view, params)
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    mainHandler.removeCallbacks(longPressRunnable)
+                    dismissView?.visibility = View.GONE
+
+                    if (!moved && !longPressTriggered && event.action == MotionEvent.ACTION_UP) {
+                        if (isPanelOpen) closePanel() else openPanel(startVoice = false)
+                    } else if (moved) {
+                        if (isOverDismissZone(event.rawX, event.rawY)) {
+                            stopSelf()
+                        } else {
+                            snapBubbleToEdge(view, params)
+                        }
+                    }
+                    true
+                }
+                else -> false
+            }
+        }
+
+        windowManager.addView(view, params)
+        bubbleView = view
+        bubbleParams = params
+        updateBubbleVisualState()
+    }
+
+    private fun isOverDismissZone(rawX: Float, rawY: Float): Boolean {
+        val dm = resources.displayMetrics
+        val centerX = dm.widthPixels / 2f
+        val dismissY = dm.heightPixels - dp(84)
+        return abs(rawX - centerX) < dp(72) && rawY > dismissY
+    }
+
+    private fun snapBubbleToEdge(view: View, params: WindowManager.LayoutParams) {
+        val dm = resources.displayMetrics
+        val bubbleW = view.width.takeIf { it > 0 } ?: dp(64)
+        val margin = dp(10)
+        val targetX = if (params.x + bubbleW / 2 < dm.widthPixels / 2) {
+            margin
+        } else {
+            dm.widthPixels - bubbleW - margin
+        }
+        val clampedY = params.y.coerceIn(dp(48), dm.heightPixels - bubbleW - dp(80))
+        params.y = clampedY
+
+        val startX = params.x
+        ValueAnimator.ofInt(startX, targetX).apply {
+            duration = 220
+            interpolator = DecelerateInterpolator()
+            addUpdateListener { anim ->
+                params.x = anim.animatedValue as Int
+                updateViewSafe(view, params)
+            }
+            start()
+        }
+    }
+
+    private fun openPanel(startVoice: Boolean) {
+        if (panelView == null) {
+            createPanelView()
+        }
+        panelView?.visibility = View.VISIBLE
+        bubbleView?.visibility = View.GONE
+        isPanelOpen = true
+        latestStatus?.let { bindStatusToPanel(it) }
+        engine.refreshStatus()
+
+        if (startVoice) {
+            mainHandler.postDelayed({ toggleVoiceListening() }, 150L)
+        }
+    }
+
+    private fun closePanel() {
+        stopVoiceListening()
+        panelView?.visibility = View.GONE
+        bubbleView?.visibility = View.VISIBLE
+        isPanelOpen = false
+    }
+
+    private fun createPanelView() {
+        val inflater = LayoutInflater.from(this)
+        val view = inflater.inflate(R.layout.overlay_panel, null)
+
+        tvPanelQiSize = view.findViewById(R.id.tv_panel_qi_size)
+        tvPanelLatency = view.findViewById(R.id.tv_panel_latency)
+        pbPanelFlash = view.findViewById(R.id.pb_panel_flash)
+        scrollChat = view.findViewById(R.id.scroll_chat)
+        chatContainer = view.findViewById(R.id.chat_container)
+        quarantineBar = view.findViewById(R.id.quarantine_bar)
+        teachBox = view.findViewById(R.id.teach_box)
+        tvTeachPrompt = view.findViewById(R.id.tv_teach_prompt)
+        etTeachAnswer = view.findViewById(R.id.et_teach_answer)
+        etInput = view.findViewById(R.id.et_prompt_input)
+        btnMic = view.findViewById(R.id.btn_mic)
+        btnMute = view.findViewById(R.id.btn_toggle_tts)
+
+        val btnMinimize: ImageButton = view.findViewById(R.id.btn_minimize)
+        val btnCloseService: ImageButton = view.findViewById(R.id.btn_close_overlay)
+        val btnSend: ImageButton = view.findViewById(R.id.btn_send)
+        val btnCommit: Button = view.findViewById(R.id.btn_quarantine_commit)
+        val btnTeach: Button = view.findViewById(R.id.btn_quarantine_teach)
+        val btnDiscard: Button = view.findViewById(R.id.btn_quarantine_discard)
+        val btnSaveTeach: Button = view.findViewById(R.id.btn_teach_save)
+        val btnCancelTeach: Button = view.findViewById(R.id.btn_teach_cancel)
+
+        updateMuteButtonUi()
+
+        btnMinimize.setOnClickListener { closePanel() }
+        btnCloseService.setOnClickListener { stopSelf() }
+
+        btnMute?.setOnClickListener {
+            val next = !QiPrefs.isTtsEnabled(this)
+            QiPrefs.setTtsEnabled(this, next)
+            if (!next) engine.stopSpeaking()
+            updateMuteButtonUi()
+        }
+
+        btnMic?.setOnClickListener { toggleVoiceListening() }
+
+        btnSend.setOnClickListener {
+            val text = etInput?.text?.toString()?.trim().orEmpty()
+            if (text.isNotEmpty()) {
+                etInput?.setText("")
+                submitPrompt(text)
+            }
+        }
+
+        etInput?.setOnEditorActionListener { _, actionId, event ->
+            if (actionId == EditorInfo.IME_ACTION_SEND ||
+                (event != null && event.keyCode == KeyEvent.KEYCODE_ENTER && event.action == KeyEvent.ACTION_DOWN)
+            ) {
+                val text = etInput?.text?.toString()?.trim().orEmpty()
+                if (text.isNotEmpty()) {
+                    etInput?.setText("")
+                    submitPrompt(text)
+                }
+                true
+            } else {
+                false
+            }
+        }
+
+        btnCommit.setOnClickListener {
+            engine.commitStaging { ok ->
+                quarantineBar?.visibility = View.GONE
+                teachBox?.visibility = View.GONE
+                appendSystemBadge(
+                    if (ok) "⚡ Gravado no Flash O(1)! Próxima vez responde em microssegundos."
+                    else "Nenhum rascunho pendente para gravar."
+                )
+            }
+        }
+
+        btnDiscard.setOnClickListener {
+            engine.discardStaging {
+                quarantineBar?.visibility = View.GONE
+                teachBox?.visibility = View.GONE
+                appendSystemBadge("Descartado da quarentena. Cofre principal intacto.")
+            }
+        }
+
+        btnTeach.setOnClickListener {
+            tvTeachPrompt?.text = getString(R.string.teach_prompt_label, lastPrompt)
+            etTeachAnswer?.setText("")
+            teachBox?.visibility = View.VISIBLE
+            etTeachAnswer?.requestFocus()
+        }
+
+        btnCancelTeach.setOnClickListener {
+            teachBox?.visibility = View.GONE
+        }
+
+        btnSaveTeach.setOnClickListener {
+            val ans = etTeachAnswer?.text?.toString()?.trim().orEmpty()
+            if (ans.isEmpty()) {
+                Toast.makeText(this, R.string.toast_type_answer, Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            engine.teachAndCommit(lastPrompt, ans) { ok ->
+                teachBox?.visibility = View.GONE
+                quarantineBar?.visibility = View.GONE
+                if (ok) {
+                    appendBubble(isUser = false, text = ans, badge = "⚡ ENSINADO & COMMITADO NO FLASH")
+                } else {
+                    appendSystemBadge("Erro ao gravar no Flash.")
+                }
+            }
+        }
+
+        // Mensagem inicial de boas-vindas no chat flutuante
+        appendBubble(
+            isUser = false,
+            text = "QI pronto no Flash! Toque no microfone ou digite abaixo. Diga \"oi\" ou \"como você funciona\" para testar o HIT instantâneo.",
+            badge = "⚡ FLASH O(1) PRONTO"
+        )
+
+        val dm = resources.displayMetrics
+        val width = (dm.widthPixels * 0.94f).toInt().coerceAtMost(dp(400))
+        val params = WindowManager.LayoutParams(
+            width,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            overlayWindowType(),
+            WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            y = dp(44)
+            softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+        }
+
+        windowManager.addView(view, params)
+        panelView = view
+        panelParams = params
+    }
+
+    private fun submitPrompt(prompt: String) {
+        lastPrompt = prompt
+        quarantineBar?.visibility = View.GONE
+        teachBox?.visibility = View.GONE
+        appendBubble(isUser = true, text = prompt, badge = null)
+
+        val placeholder = appendBubble(isUser = false, text = "Consultando Flash O(1)...", badge = "⏳ QI")
+        activeStreamTextView = placeholder
+
+        engine.askRealtime(
+            rawPrompt = prompt,
+            onStreamDelta = { partial ->
+                activeStreamTextView?.text = partial
+                tvPanelLatency?.text = getString(R.string.badge_loyal_streaming)
+                scrollChatToBottom()
+            },
+            onComplete = { resp ->
+                activeStreamTextView?.text = resp.answer
+                activeStreamTextView = null
+
+                when (resp.source) {
+                    QiAnswerSource.FLASH_HIT -> {
+                        tvPanelLatency?.text = getString(R.string.badge_flash_hit, resp.latencyUs)
+                        quarantineBar?.visibility = View.GONE
+                    }
+                    QiAnswerSource.LOYAL_STREAM -> {
+                        val ms = (resp.latencyUs / 1000L).coerceAtLeast(1L)
+                        tvPanelLatency?.text = getString(R.string.badge_loyal_done, ms)
+                        quarantineBar?.visibility = View.VISIBLE
+                    }
+                    QiAnswerSource.QUARANTINE_MISS -> {
+                        tvPanelLatency?.text = getString(R.string.badge_quarantine)
+                        quarantineBar?.visibility = View.VISIBLE
+                    }
+                }
+                scrollChatToBottom()
+            }
+        )
+    }
+
+    private fun appendBubble(isUser: Boolean, text: String, badge: String?): TextView {
+        val container = chatContainer ?: return TextView(this)
+        val wrapper = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            val lp = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                gravity = if (isUser) Gravity.END else Gravity.START
+                topMargin = dp(6)
+                bottomMargin = dp(2)
+            }
+            layoutParams = lp
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+            setBackgroundResource(
+                if (isUser) R.drawable.bg_msg_user else R.drawable.bg_msg_qi
+            )
+        }
+
+        if (!badge.isNullOrEmpty()) {
+            val tvBadge = TextView(this).apply {
+                this.text = badge
+                textSize = 10f
+                setTextColor(ContextCompat.getColor(this@QiOverlayService, R.color.qi_cyan))
+            }
+            wrapper.addView(tvBadge)
+        }
+
+        val tvBody = TextView(this).apply {
+            this.text = text
+            textSize = 14f
+            setTextColor(ContextCompat.getColor(this@QiOverlayService, R.color.qi_text_primary))
+            maxWidth = dp(280)
+        }
+        wrapper.addView(tvBody)
+        container.addView(wrapper)
+        scrollChatToBottom()
+        return tvBody
+    }
+
+    private fun appendSystemBadge(text: String) {
+        val container = chatContainer ?: return
+        val tv = TextView(this).apply {
+            this.text = text
+            textSize = 12f
+            gravity = Gravity.CENTER
+            setTextColor(ContextCompat.getColor(this@QiOverlayService, R.color.qi_emerald))
+            setPadding(dp(8), dp(4), dp(8), dp(4))
+        }
+        container.addView(tv)
+        scrollChatToBottom()
+    }
+
+    private fun scrollChatToBottom() {
+        scrollChat?.post {
+            scrollChat?.fullScroll(View.FOCUS_DOWN)
+        }
+    }
+
+    private fun toggleVoiceListening() {
+        if (isListening) {
+            stopVoiceListening()
+            return
+        }
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
+            != PackageManager.PERMISSION_GRANTED
+        ) {
+            Toast.makeText(this, R.string.toast_need_mic, Toast.LENGTH_LONG).show()
+            return
+        }
+        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+            Toast.makeText(this, R.string.toast_no_stt, Toast.LENGTH_LONG).show()
+            return
+        }
+
+        engine.stopSpeaking()
+        if (speechRecognizer == null) {
+            speechRecognizer = SpeechRecognizer.createSpeechRecognizer(this).apply {
+                setRecognitionListener(object : RecognitionListener {
+                    override fun onReadyForSpeech(params: Bundle?) {
+                        isListening = true
+                        tvPanelLatency?.text = getString(R.string.badge_listening)
+                        updateMicButtonUi()
+                        updateBubbleVisualState()
+                    }
+
+                    override fun onBeginningOfSpeech() {}
+                    override fun onRmsChanged(rmsdB: Float) {}
+                    override fun onBufferReceived(buffer: ByteArray?) {}
+
+                    override fun onEndOfSpeech() {
+                        isListening = false
+                        updateMicButtonUi()
+                        updateBubbleVisualState()
+                    }
+
+                    override fun onError(error: Int) {
+                        isListening = false
+                        tvPanelLatency?.text = getString(R.string.badge_ready)
+                        updateMicButtonUi()
+                        updateBubbleVisualState()
+                    }
+
+                    override fun onResults(results: Bundle?) {
+                        isListening = false
+                        updateMicButtonUi()
+                        updateBubbleVisualState()
+                        val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                        val spoken = matches?.firstOrNull()?.trim().orEmpty()
+                        if (spoken.isNotEmpty()) {
+                            etInput?.setText("")
+                            submitPrompt(spoken)
+                        }
+                    }
+
+                    override fun onPartialResults(partialResults: Bundle?) {
+                        val partial = partialResults
+                            ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                            ?.firstOrNull()
+                            .orEmpty()
+                        if (partial.isNotEmpty()) {
+                            etInput?.setText(partial)
+                            etInput?.setSelection(partial.length)
+                        }
+                    }
+
+                    override fun onEvent(eventType: Int, params: Bundle?) {}
+                })
+            }
+        }
+
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, "pt-BR")
+            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+        }
+        speechRecognizer?.startListening(intent)
+    }
+
+    private fun stopVoiceListening() {
+        isListening = false
+        try {
+            speechRecognizer?.stopListening()
+            speechRecognizer?.cancel()
+            speechRecognizer?.destroy()
+        } catch (_: Exception) {
+        }
+        speechRecognizer = null
+        updateMicButtonUi()
+        updateBubbleVisualState()
+    }
+
+    private fun updateMicButtonUi() {
+        btnMic?.setBackgroundResource(
+            if (isListening) R.drawable.bg_mic_active else R.drawable.bg_icon_circle
+        )
+    }
+
+    private fun updateMuteButtonUi() {
+        val enabled = QiPrefs.isTtsEnabled(this)
+        btnMute?.setImageResource(
+            if (enabled) R.drawable.ic_volume_on else R.drawable.ic_volume_off
+        )
+    }
+
+    private fun updateBubbleVisualState() {
+        val dot = bubbleStatusDot ?: return
+        val res = when {
+            isListening -> R.drawable.dot_listening
+            isSpeaking -> R.drawable.dot_speaking
+            else -> R.drawable.dot_ready
+        }
+        dot.setBackgroundResource(res)
+    }
+
+    override fun onSpeakingChanged(speaking: Boolean) {
+        isSpeaking = speaking
+        updateBubbleVisualState()
+    }
+
+    override fun onStatusChanged(status: QiStatus) {
+        latestStatus = status
+        bindStatusToPanel(status)
+    }
+
+    private fun bindStatusToPanel(status: QiStatus) {
+        val sizeStr = Formatter.formatShortFileSize(this, status.activeSegBytes)
+        tvPanelQiSize?.text = getString(R.string.panel_qi_size_fmt, status.committedRecords, sizeStr)
+        pbPanelFlash?.progress = status.fillPercent.coerceAtLeast(if (status.committedRecords > 0) 3 else 0)
+    }
+
+    private fun updateViewSafe(view: View?, params: WindowManager.LayoutParams?) {
+        if (view != null && params != null && view.isAttachedToWindow) {
+            try {
+                windowManager.updateViewLayout(view, params)
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun removeViewSafe(view: View?) {
+        if (view != null && view.isAttachedToWindow) {
+            try {
+                windowManager.removeView(view)
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun dp(value: Int): Int =
+        (value * resources.displayMetrics.density).toInt()
+}

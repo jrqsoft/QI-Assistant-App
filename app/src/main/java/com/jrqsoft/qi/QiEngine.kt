@@ -1,0 +1,524 @@
+package com.jrqsoft.qi
+
+import android.content.Context
+import android.os.Handler
+import android.os.Looper
+import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
+import android.util.Log
+import androidx.annotation.Keep
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.BufferedReader
+import java.io.File
+import java.io.InputStreamReader
+import java.io.OutputStreamWriter
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.Locale
+import java.util.UUID
+import java.util.concurrent.CopyOnWriteArraySet
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+
+data class QiStatus(
+    val committedRecords: Long,
+    val activeSegBytes: Long,
+    val rolloverLimitBytes: Long,
+    val segmentCount: Long,
+    val stagingCursor: Long,
+    val vmRssKb: Long,
+    val vmHwmKb: Long,
+    val budgetMb: Long,
+    val lmkHalvings: Long
+) {
+    val fillPercent: Int
+        get() = if (rolloverLimitBytes > 0L) {
+            ((activeSegBytes * 100L) / rolloverLimitBytes).toInt().coerceIn(0, 100)
+        } else 0
+}
+
+enum class QiAnswerSource {
+    FLASH_HIT,
+    LOYAL_STREAM,
+    QUARANTINE_MISS
+}
+
+data class QiResponse(
+    val prompt: String,
+    val answer: String,
+    val source: QiAnswerSource,
+    val latencyUs: Long,
+    val awaitingApproval: Boolean
+)
+
+/**
+ * Bridge principal do QI (Queiroz Intelligence) no Android:
+ *  - Carrega libqi_jni.so (Camada 0 opcode64 + Camada 1 Cofre Flash O(1) + Hook QIAU)
+ *  - Recebe frases em tempo real via onNativeAudioChunk() -> Android TTS (pt-BR)
+ *  - Suporta Camada 2 local opcional (Loyal 6GB via llama-server SSE em 127.0.0.1:8080)
+ */
+class QiEngine private constructor(private val appContext: Context) {
+
+    companion object {
+        private const val TAG = "QiEngine"
+        const val AUDIO_FLAG_SENTENCE = 1 shl 0
+        const val AUDIO_FLAG_FINAL = 1 shl 1
+        const val AUDIO_FLAG_CACHE_HIT = 1 shl 2
+
+        @Volatile
+        private var instance: QiEngine? = null
+
+        init {
+            System.loadLibrary("qi_jni")
+        }
+
+        fun getInstance(context: Context): QiEngine {
+            return instance ?: synchronized(this) {
+                instance ?: QiEngine(context.applicationContext).also { instance = it }
+            }
+        }
+    }
+
+    interface Listener {
+        fun onSpeakingChanged(speaking: Boolean) {}
+        fun onStatusChanged(status: QiStatus) {}
+    }
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val worker = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "qi-engine-worker").apply { isDaemon = true }
+    }
+    private val listeners = CopyOnWriteArraySet<Listener>()
+    private val initialized = AtomicBoolean(false)
+    private val ttsReady = AtomicBoolean(false)
+    private val flushNextAudio = AtomicBoolean(false)
+
+    @Volatile
+    private var tts: TextToSpeech? = null
+
+    @Volatile
+    private var activeSpeakCount = 0
+
+    // ---- Assinaturas nativas exatas do qi_jni.c ----
+    external fun nativeInit(vaultDir: String): Boolean
+    external fun nativeAsk(prompt: String): String
+    external fun nativeLookupOnly(prompt: String): String
+    external fun nativeStage(prompt: String, answer: String): Boolean
+    external fun nativeEmitAudioSentence(sentence: String, flags: Int)
+    external fun nativeCommit(): Boolean
+    external fun nativeDiscard(): Boolean
+    external fun nativeTeachAndCommit(prompt: String, answer: String): Boolean
+    external fun nativeGetStatus(): LongArray
+    external fun nativeGetMemoryStats(): LongArray
+    external fun nativeClose()
+
+    fun addListener(listener: Listener) {
+        listeners.add(listener)
+    }
+
+    fun removeListener(listener: Listener) {
+        listeners.remove(listener)
+    }
+
+    fun ensureInitialized(onReady: ((Boolean) -> Unit)? = null) {
+        if (initialized.get()) {
+            onReady?.let { cb -> mainHandler.post { cb(true) } }
+            return
+        }
+        initTtsIfNeeded()
+        worker.execute {
+            val ok = if (initialized.get()) {
+                true
+            } else {
+                val vaultDir = File(appContext.filesDir, "qi_vault").apply { mkdirs() }
+                val rc = nativeInit(vaultDir.absolutePath)
+                if (rc) {
+                    initialized.set(true)
+                    seedStarterKnowledgeIfFirstRun()
+                }
+                rc
+            }
+            val st = readStatusSync()
+            mainHandler.post {
+                notifyStatus(st)
+                onReady?.invoke(ok)
+            }
+        }
+    }
+
+    private fun seedStarterKnowledgeIfFirstRun() {
+        if (QiPrefs.isStarterSeeded(appContext)) return
+        val status = nativeGetStatus()
+        if (status.isNotEmpty() && status[0] == 0L) {
+            val starters = listOf(
+                "oi" to "Olá! Sou o QI, seu assistente local em tempo real. Tudo que você me ensinar fica gravado direto no Flash do seu celular.",
+                "olá" to "Olá! Sou o QI, rodando 100% local no seu Android. Pode falar ou digitar que eu respondo na hora!",
+                "bom dia" to "Bom dia! O QI está pronto no Flash. Como posso ajudar você hoje?",
+                "quem é você" to "Eu sou o QI, Queiroz Intelligence. Rodo direto no Flash do celular, respondo em microssegundos e aprendo com você sem depender da nuvem.",
+                "como você funciona" to "Eu transformo sua pergunta em um código de 64 bits, busco no meu cofre Flash em microssegundos e, se ainda não souber, você pode me ensinar na hora!"
+            )
+            for ((q, a) in starters) {
+                nativeTeachAndCommit(q, a)
+            }
+        }
+        QiPrefs.markStarterSeeded(appContext)
+    }
+
+    private fun initTtsIfNeeded() {
+        if (tts != null) return
+        mainHandler.post {
+            if (tts != null) return@post
+            tts = TextToSpeech(appContext) { status ->
+                if (status == TextToSpeech.SUCCESS) {
+                    val engine = tts ?: return@TextToSpeech
+                    val br = Locale("pt", "BR")
+                    val res = engine.setLanguage(br)
+                    if (res == TextToSpeech.LANG_MISSING_DATA || res == TextToSpeech.LANG_NOT_SUPPORTED) {
+                        engine.setLanguage(Locale.getDefault())
+                    }
+                    engine.setSpeechRate(1.06f)
+                    engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                        override fun onStart(utteranceId: String?) {
+                            activeSpeakCount++
+                            mainHandler.post { notifySpeaking(true) }
+                        }
+
+                        override fun onDone(utteranceId: String?) {
+                            activeSpeakCount = (activeSpeakCount - 1).coerceAtLeast(0)
+                            if (activeSpeakCount == 0) {
+                                mainHandler.post { notifySpeaking(false) }
+                            }
+                        }
+
+                        @Deprecated("Deprecated in Android API")
+                        override fun onError(utteranceId: String?) {
+                            activeSpeakCount = (activeSpeakCount - 1).coerceAtLeast(0)
+                            if (activeSpeakCount == 0) {
+                                mainHandler.post { notifySpeaking(false) }
+                            }
+                        }
+                    })
+                    ttsReady.set(true)
+                } else {
+                    Log.w(TAG, "Android TTS init failed with code $status")
+                }
+            }
+        }
+    }
+
+    /**
+     * Callback zero-copy invocado diretamente pelo C11 (qi_audio_hook.c -> qi_jni.c)
+     * a cada frase completa (. ! ? \n) para saída de voz imediata em tempo real.
+     */
+    @Keep
+    fun onNativeAudioChunk(text: String, flags: Int) {
+        val clean = text.trim()
+        if (clean.isEmpty()) return
+        if (!QiPrefs.isTtsEnabled(appContext)) return
+        if (!ttsReady.get()) return
+
+        val shouldFlush = flushNextAudio.getAndSet(false)
+        val queueMode = if (shouldFlush) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
+        val utteranceId = "qiau-${flags}-${UUID.randomUUID()}"
+        mainHandler.post {
+            tts?.speak(clean, queueMode, null, utteranceId)
+        }
+    }
+
+    fun stopSpeaking() {
+        activeSpeakCount = 0
+        mainHandler.post {
+            tts?.stop()
+            notifySpeaking(false)
+        }
+    }
+
+    /**
+     * Consulta em tempo real:
+     *  1. Camada 0 + Camada 1: busca O(1) exata no Cofre Flash (microssegundos + QIAU imediato).
+     *  2. Se MISS e Loyal 6GB local estiver ativo: faz streaming SSE e dispara frase a frase via QIAU,
+     *     depois coloca o par (pergunta, resposta) na Quarentena (`staging.tdbl`) aguardando aprovação.
+     *  3. Se Loyal 6GB estiver offline/desativado: chama `nativeAsk()` que prepara Quarentena + modo Ensinar.
+     */
+    fun askRealtime(
+        rawPrompt: String,
+        onStreamDelta: (String) -> Unit,
+        onComplete: (QiResponse) -> Unit
+    ) {
+        val prompt = rawPrompt.trim()
+        if (prompt.isEmpty()) return
+
+        ensureInitialized {
+            worker.execute {
+                flushNextAudio.set(true)
+
+                // 1. Tentativa exata no Cofre Flash O(1)
+                val lookup = nativeLookupOnly(prompt)
+                val firstBar = lookup.indexOf('|')
+                val secondBar = if (firstBar >= 0) lookup.indexOf('|', firstBar + 1) else -1
+                if (firstBar > 0 && secondBar > firstBar) {
+                    val code = lookup.substring(0, firstBar)
+                    val latencyUs = lookup.substring(firstBar + 1, secondBar).toLongOrNull() ?: 0L
+                    val body = lookup.substring(secondBar + 1)
+                    if (code == "1" && body.isNotEmpty()) {
+                        val st = readStatusSync()
+                        mainHandler.post {
+                            notifyStatus(st)
+                            onComplete(
+                                QiResponse(
+                                    prompt = prompt,
+                                    answer = body,
+                                    source = QiAnswerSource.FLASH_HIT,
+                                    latencyUs = latencyUs,
+                                    awaitingApproval = false
+                                )
+                            )
+                        }
+                        return@execute
+                    }
+                }
+
+                // 2. Se MISS, tenta Camada 2 local (Loyal 6GB llama-server) se habilitado
+                if (QiPrefs.isLoyalEnabled(appContext)) {
+                    val loyalUrl = QiPrefs.getLoyalUrl(appContext)
+                    val t0 = System.nanoTime()
+                    val streamed = tryStreamLoyal6Gb(loyalUrl, prompt, onStreamDelta)
+                    if (streamed != null && streamed.isNotBlank()) {
+                        val elapsedUs = (System.nanoTime() - t0) / 1000L
+                        nativeStage(prompt, streamed)
+                        val st = readStatusSync()
+                        mainHandler.post {
+                            notifyStatus(st)
+                            onComplete(
+                                QiResponse(
+                                    prompt = prompt,
+                                    answer = streamed,
+                                    source = QiAnswerSource.LOYAL_STREAM,
+                                    latencyUs = elapsedUs,
+                                    awaitingApproval = true
+                                )
+                            )
+                        }
+                        return@execute
+                    }
+                }
+
+                // 3. Fallback 100% Flash standalone -> nativeAsk (Quarentena + Ensinar)
+                val t0 = System.nanoTime()
+                val raw = nativeAsk(prompt)
+                val elapsedUs = (System.nanoTime() - t0) / 1000L
+                val sep = raw.indexOf('|')
+                val state = if (sep > 0) raw.substring(0, sep) else "3"
+                val answer = if (sep >= 0) raw.substring(sep + 1) else raw
+                val st = readStatusSync()
+                mainHandler.post {
+                    notifyStatus(st)
+                    onComplete(
+                        QiResponse(
+                            prompt = prompt,
+                            answer = answer,
+                            source = if (state == "1") QiAnswerSource.FLASH_HIT else QiAnswerSource.QUARANTINE_MISS,
+                            latencyUs = elapsedUs,
+                            awaitingApproval = (state != "1")
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    private fun tryStreamLoyal6Gb(
+        baseUrl: String,
+        prompt: String,
+        onStreamDelta: (String) -> Unit
+    ): String? {
+        var conn: HttpURLConnection? = null
+        return try {
+            val endpoint = URL(baseUrl.trimEnd('/') + "/v1/chat/completions")
+            conn = (endpoint.openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = 700
+                readTimeout = 45000
+                doOutput = true
+                setRequestProperty("Content-Type", "application/json; charset=utf-8")
+            }
+
+            val payload = JSONObject().apply {
+                put("model", "loyal")
+                put("stream", true)
+                put("temperature", 0.8)
+                put("top_p", 0.95)
+                put("messages", JSONArray().apply {
+                    put(JSONObject().apply {
+                        put("role", "system")
+                        put(
+                            "content",
+                            "Você é o QI (Queiroz Intelligence), assistente pessoal rodando localmente no Android. Responda em português de forma clara, direta e útil."
+                        )
+                    })
+                    put(JSONObject().apply {
+                        put("role", "user")
+                        put("content", prompt)
+                    })
+                })
+            }
+
+            OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { writer ->
+                writer.write(payload.toString())
+                writer.flush()
+            }
+
+            if (conn.responseCode !in 200..299) return null
+
+            val full = StringBuilder()
+            val sentenceBuf = StringBuilder()
+            BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { reader ->
+                while (true) {
+                    val line = reader.readLine() ?: break
+                    val trimmed = line.trim()
+                    if (!trimmed.startsWith("data:")) continue
+                    val data = trimmed.removePrefix("data:").trim()
+                    if (data == "[DONE]") break
+                    val token = parseDeltaToken(data) ?: continue
+                    full.append(token)
+                    sentenceBuf.append(token)
+                    val snapshot = full.toString()
+                    mainHandler.post { onStreamDelta(snapshot) }
+
+                    flushCompletedSentences(sentenceBuf)
+                }
+            }
+            val tail = sentenceBuf.toString().trim()
+            if (tail.isNotEmpty()) {
+                nativeEmitAudioSentence(tail, AUDIO_FLAG_FINAL)
+            }
+            full.toString().trim()
+        } catch (e: Exception) {
+            Log.d(TAG, "Loyal 6GB local server unavailable (${e.message}); using Flash standalone")
+            null
+        } finally {
+            conn?.disconnect()
+        }
+    }
+
+    private fun parseDeltaToken(jsonLine: String): String? {
+        return try {
+            val obj = JSONObject(jsonLine)
+            val choices = obj.optJSONArray("choices") ?: return null
+            if (choices.length() == 0) return null
+            val delta = choices.getJSONObject(0).optJSONObject("delta") ?: return null
+            if (delta.isNull("content")) null else delta.optString("content", "").takeIf { it.isNotEmpty() }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun flushCompletedSentences(buf: StringBuilder) {
+        val seps = charArrayOf('.', '!', '?', '\n')
+        while (true) {
+            var idx = -1
+            for (i in 0 until buf.length) {
+                if (buf[i] in seps) {
+                    idx = i
+                    break
+                }
+            }
+            if (idx < 0) break
+            val sentence = buf.substring(0, idx + 1).trim()
+            buf.delete(0, idx + 1)
+            if (sentence.isNotEmpty()) {
+                nativeEmitAudioSentence(sentence, 0)
+            }
+        }
+    }
+
+    fun commitStaging(onDone: (Boolean) -> Unit) {
+        worker.execute {
+            val ok = nativeCommit()
+            val st = readStatusSync()
+            mainHandler.post {
+                notifyStatus(st)
+                onDone(ok)
+            }
+        }
+    }
+
+    fun discardStaging(onDone: (Boolean) -> Unit) {
+        worker.execute {
+            val ok = nativeDiscard()
+            val st = readStatusSync()
+            mainHandler.post {
+                notifyStatus(st)
+                onDone(ok)
+            }
+        }
+    }
+
+    fun teachAndCommit(prompt: String, answer: String, onDone: (Boolean) -> Unit) {
+        val q = prompt.trim()
+        val a = answer.trim()
+        if (q.isEmpty() || a.isEmpty()) {
+            mainHandler.post { onDone(false) }
+            return
+        }
+        worker.execute {
+            val ok = nativeTeachAndCommit(q, a)
+            val st = readStatusSync()
+            mainHandler.post {
+                notifyStatus(st)
+                onDone(ok)
+            }
+        }
+    }
+
+    fun refreshStatus(onResult: ((QiStatus) -> Unit)? = null) {
+        ensureInitialized {
+            worker.execute {
+                val st = readStatusSync()
+                mainHandler.post {
+                    notifyStatus(st)
+                    onResult?.invoke(st)
+                }
+            }
+        }
+    }
+
+    private fun readStatusSync(): QiStatus {
+        val v = nativeGetStatus()
+        val m = nativeGetMemoryStats()
+        return QiStatus(
+            committedRecords = v.getOrElse(0) { 0L },
+            activeSegBytes = v.getOrElse(1) { 0L },
+            rolloverLimitBytes = v.getOrElse(2) { 0xFC000000L },
+            segmentCount = v.getOrElse(3) { 0L },
+            stagingCursor = v.getOrElse(4) { 0L },
+            vmRssKb = m.getOrElse(0) { 0L },
+            vmHwmKb = m.getOrElse(1) { 0L },
+            budgetMb = m.getOrElse(2) { 0L },
+            lmkHalvings = m.getOrElse(3) { 0L }
+        )
+    }
+
+    private fun notifySpeaking(speaking: Boolean) {
+        for (l in listeners) l.onSpeakingChanged(speaking)
+    }
+
+    private fun notifyStatus(status: QiStatus) {
+        for (l in listeners) l.onStatusChanged(status)
+    }
+
+    fun shutdown() {
+        stopSpeaking()
+        worker.execute {
+            if (initialized.getAndSet(false)) {
+                nativeClose()
+            }
+        }
+        mainHandler.post {
+            tts?.shutdown()
+            tts = null
+            ttsReady.set(false)
+        }
+    }
+}
