@@ -47,7 +47,7 @@ class MainActivity : AppCompatActivity(), QiEngine.Listener, QiModelManager.List
     // Neural model loader / unloader
     private lateinit var tvModelRuntimeStatus: TextView
     private lateinit var btnFetchModels: Button
-    private lateinit var spinnerModels: Spinner
+    private lateinit var modelsListContainer: LinearLayout
     private lateinit var tvModelDesc: TextView
     private lateinit var pbModelDownload: ProgressBar
     private lateinit var tvModelDownloadInfo: TextView
@@ -98,7 +98,7 @@ class MainActivity : AppCompatActivity(), QiEngine.Listener, QiModelManager.List
 
         bindViews()
         setupListeners()
-        populateModelSpinner(modelManager.catalog)
+        populateModelList(modelManager.catalog)
         refreshAllUi()
 
         // Busca silenciosamente o catálogo atualizado no repositório
@@ -126,7 +126,7 @@ class MainActivity : AppCompatActivity(), QiEngine.Listener, QiModelManager.List
 
         tvModelRuntimeStatus = findViewById(R.id.tv_model_runtime_status)
         btnFetchModels = findViewById(R.id.btn_fetch_models)
-        spinnerModels = findViewById(R.id.spinner_models)
+        modelsListContainer = findViewById(R.id.models_list_container)
         tvModelDesc = findViewById(R.id.tv_model_desc)
         pbModelDownload = findViewById(R.id.pb_model_download)
         tvModelDownloadInfo = findViewById(R.id.tv_model_download_info)
@@ -168,19 +168,8 @@ class MainActivity : AppCompatActivity(), QiEngine.Listener, QiModelManager.List
                     else "Usando catálogo offline (${models.size} modelos).",
                     Toast.LENGTH_SHORT
                 ).show()
-                refreshModelControlsUi()
+                populateModelList(models)
             }
-        }
-
-        spinnerModels.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
-            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
-                val spec = currentModels.getOrNull(position) ?: return
-                selectedModel = spec
-                QiPrefs.setSelectedModelId(this@MainActivity, spec.id)
-                refreshModelControlsUi()
-            }
-
-            override fun onNothingSelected(parent: AdapterView<*>?) {}
         }
 
         btnDownloadOrDeleteModel.setOnClickListener {
@@ -323,25 +312,79 @@ class MainActivity : AppCompatActivity(), QiEngine.Listener, QiModelManager.List
         }
     }
 
-    private fun populateModelSpinner(models: List<QiModelSpec>) {
+    private fun populateModelList(models: List<QiModelSpec>) {
         currentModels = models
-        val labels = models.map { m ->
-            val sizeLabel = Formatter.formatShortFileSize(this, m.sizeBytes)
-            val dlTag = if (modelManager.isDownloaded(m)) " ✓" else ""
-            "${m.name} ($sizeLabel)$dlTag"
-        }
-        val adapter = ArrayAdapter(this, android.R.layout.simple_spinner_item, labels).apply {
-            setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
-        }
-        spinnerModels.adapter = adapter
-
         val savedId = QiPrefs.getSelectedModelId(this)
         val idx = models.indexOfFirst { it.id == savedId }.takeIf { it >= 0 } ?: 0
         if (models.isNotEmpty()) {
-            spinnerModels.setSelection(idx, false)
             selectedModel = models[idx]
         }
+        renderModelCards()
         refreshModelControlsUi()
+    }
+
+    private fun renderModelCards() {
+        modelsListContainer.removeAllViews()
+        for (m in currentModels) {
+            val isSelected = selectedModel?.id == m.id
+            val isDownloaded = modelManager.isDownloaded(m)
+            val isLoaded = modelManager.isModelLoaded() && modelManager.activeModel?.id == m.id
+            val sizeLabel = Formatter.formatShortFileSize(this, m.sizeBytes)
+            val speedTag = when {
+                m.id.contains("0.5b") -> "🚀 1–2s"
+                m.id.contains("1.5b") -> "⚡ 4–6s"
+                else -> "🧠 27B"
+            }
+
+            val card = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(12), dp(9), dp(12), dp(9))
+                setBackgroundResource(
+                    if (isSelected) R.drawable.bg_panel else R.drawable.bg_input
+                )
+                val lp = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(6) }
+                layoutParams = lp
+                setOnClickListener {
+                    selectedModel = m
+                    QiPrefs.setSelectedModelId(this@MainActivity, m.id)
+                    renderModelCards()
+                    refreshModelControlsUi()
+                }
+            }
+
+            val statusTag = when {
+                isLoaded -> " · 🟢 Carregado"
+                isDownloaded -> " · ✓ Baixado"
+                else -> " · Não baixado"
+            }
+            val radio = if (isSelected) "● " else "○ "
+            val tvTitle = TextView(this).apply {
+                text = "$radio${m.name}"
+                textSize = 13f
+                setTextColor(
+                    ContextCompat.getColor(
+                        this@MainActivity,
+                        if (isSelected) R.color.qi_cyan else R.color.qi_text_primary
+                    )
+                )
+            }
+            val tvMeta = TextView(this).apply {
+                text = "$speedTag · $sizeLabel$statusTag"
+                textSize = 11.5f
+                setTextColor(
+                    ContextCompat.getColor(
+                        this@MainActivity,
+                        if (isLoaded || isDownloaded) R.color.qi_emerald else R.color.qi_text_secondary
+                    )
+                )
+            }
+            card.addView(tvTitle)
+            card.addView(tvMeta)
+            modelsListContainer.addView(card)
+        }
     }
 
     private fun refreshAllUi() {
@@ -618,6 +661,7 @@ class MainActivity : AppCompatActivity(), QiEngine.Listener, QiModelManager.List
 
     // ---- QiModelManager.Listener ----
     override fun onRuntimeStateChanged(state: ModelRuntimeState, loadedModel: QiModelSpec?, detail: String) {
+        renderModelCards()
         refreshModelControlsUi()
         engine.refreshStatus()
     }
@@ -641,14 +685,14 @@ class MainActivity : AppCompatActivity(), QiEngine.Listener, QiModelManager.List
             } else {
                 tvModelDownloadInfo.visibility = View.VISIBLE
                 tvModelDownloadInfo.text = "✅ Download concluído! Toque em 'Carregar Modelo'."
-                populateModelSpinner(modelManager.catalog)
+                populateModelList(modelManager.catalog)
             }
             refreshModelControlsUi()
         }
     }
 
     override fun onCatalogUpdated(models: List<QiModelSpec>, fromNetwork: Boolean) {
-        populateModelSpinner(models)
+        populateModelList(models)
     }
 
     private fun dp(value: Int): Int =
