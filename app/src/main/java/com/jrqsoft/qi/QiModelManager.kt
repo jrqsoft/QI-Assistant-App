@@ -322,14 +322,17 @@ class QiModelManager private constructor(private val appContext: Context) {
         ioExecutor.execute {
             try {
                 val threads = (Runtime.getRuntime().availableProcessors() / 2).coerceIn(2, 4)
+                val mobileCtx = spec.ctxSize.coerceAtMost(2048)
                 val cmd = mutableListOf(
                     bin.absolutePath,
                     "--model", file.absolutePath,
                     "--alias", "loyal",
-                    "--ctx-size", spec.ctxSize.toString(),
+                    "--ctx-size", mobileCtx.toString(),
                     "--threads", threads.toString(),
                     "--gpu-layers", "0",
                     "--no-webui",
+                    "--reasoning", "off",
+                    "--reasoning-budget", "0",
                     "--host", "127.0.0.1",
                     "--port", "8080"
                 )
@@ -339,12 +342,11 @@ class QiModelManager private constructor(private val appContext: Context) {
                             "--cache-type-k", "q8_0",
                             "--cache-type-v", "q8_0",
                             "--jinja",
-                            "--reasoning-format", "deepseek",
-                            "--temp", "1.0",
-                            "--top-p", "0.95",
+                            "--temp", "0.7",
+                            "--top-p", "0.9",
                             "--top-k", "20",
-                            "--min-p", "0",
-                            "--presence-penalty", "1.5"
+                            "--min-p", "0.05",
+                            "--presence-penalty", "1.2"
                         )
                     )
                 }

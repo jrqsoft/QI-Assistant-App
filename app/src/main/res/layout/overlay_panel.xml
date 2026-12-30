@@ -45,32 +45,42 @@
         </LinearLayout>
 
         <ImageButton
+            android:id="@+id/btn_expand"
+            android:layout_width="32dp"
+            android:layout_height="32dp"
+            android:background="@drawable/bg_icon_circle"
+            android:contentDescription="Expandir"
+            android:padding="6dp"
+            android:src="@drawable/ic_expand" />
+
+        <ImageButton
             android:id="@+id/btn_toggle_tts"
-            android:layout_width="34dp"
-            android:layout_height="34dp"
+            android:layout_width="32dp"
+            android:layout_height="32dp"
+            android:layout_marginStart="5dp"
             android:background="@drawable/bg_icon_circle"
             android:contentDescription="Voz QIAU"
-            android:padding="7dp"
+            android:padding="6dp"
             android:src="@drawable/ic_volume_on" />
 
         <ImageButton
             android:id="@+id/btn_minimize"
-            android:layout_width="34dp"
-            android:layout_height="34dp"
-            android:layout_marginStart="6dp"
+            android:layout_width="32dp"
+            android:layout_height="32dp"
+            android:layout_marginStart="5dp"
             android:background="@drawable/bg_icon_circle"
             android:contentDescription="Minimizar"
-            android:padding="7dp"
+            android:padding="6dp"
             android:src="@drawable/ic_minimize" />
 
         <ImageButton
             android:id="@+id/btn_close_overlay"
-            android:layout_width="34dp"
-            android:layout_height="34dp"
-            android:layout_marginStart="6dp"
+            android:layout_width="32dp"
+            android:layout_height="32dp"
+            android:layout_marginStart="5dp"
             android:background="@drawable/bg_icon_circle"
             android:contentDescription="Fechar"
-            android:padding="7dp"
+            android:padding="6dp"
             android:src="@drawable/ic_close" />
     </LinearLayout>
 

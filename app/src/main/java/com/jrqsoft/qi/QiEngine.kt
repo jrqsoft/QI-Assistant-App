@@ -101,6 +101,11 @@ class QiEngine private constructor(private val appContext: Context) {
     @Volatile
     private var activeSpeakCount = 0
 
+    @Volatile
+    private var activeConnection: HttpURLConnection? = null
+
+    private val cancelGenerationFlag = AtomicBoolean(false)
+
     // ---- Assinaturas nativas exatas do qi_jni.c ----
     external fun nativeInit(vaultDir: String): Boolean
     external fun nativeAsk(prompt: String): String
@@ -120,6 +125,16 @@ class QiEngine private constructor(private val appContext: Context) {
 
     fun removeListener(listener: Listener) {
         listeners.remove(listener)
+    }
+
+    fun cancelActiveGeneration() {
+        cancelGenerationFlag.set(true)
+        try {
+            activeConnection?.disconnect()
+        } catch (_: Exception) {
+        }
+        activeConnection = null
+        stopSpeaking()
     }
 
     fun ensureInitialized(onReady: ((Boolean) -> Unit)? = null) {
@@ -348,8 +363,29 @@ class QiEngine private constructor(private val appContext: Context) {
                     } else {
                         QiPrefs.getLoyalUrl(appContext)
                     }
+                    cancelGenerationFlag.set(false)
+                    mainHandler.post { onStreamDelta("🧠 Gerando no modelo local...") }
                     val t0 = System.nanoTime()
                     val streamed = tryStreamLoyal6Gb(loyalUrl, prompt, onStreamDelta)
+                    if (cancelGenerationFlag.get()) {
+                        val partial = streamed?.trim().orEmpty()
+                        val msg = if (partial.isNotEmpty()) "$partial\n\n(Geração interrompida)" else "(Geração interrompida pelo usuário)"
+                        val st = readStatusSync()
+                        mainHandler.post {
+                            notifyStatus(st)
+                            onComplete(
+                                QiResponse(
+                                    prompt = prompt,
+                                    answer = msg,
+                                    source = QiAnswerSource.LOYAL_STREAM,
+                                    latencyUs = (System.nanoTime() - t0) / 1000L,
+                                    awaitingApproval = partial.isNotEmpty()
+                                )
+                            )
+                        }
+                        if (partial.isNotEmpty()) nativeStage(prompt, partial)
+                        return@execute
+                    }
                     if (streamed != null && streamed.isNotBlank()) {
                         val elapsedUs = (System.nanoTime() - t0) / 1000L
                         val safeAnswer = if (QiSafety.isSafeForFamily(streamed)) {
@@ -407,6 +443,7 @@ class QiEngine private constructor(private val appContext: Context) {
         onStreamDelta: (String) -> Unit
     ): String? {
         var conn: HttpURLConnection? = null
+        val full = StringBuilder()
         return try {
             val endpoint = URL(baseUrl.trimEnd('/') + "/v1/chat/completions")
             conn = (endpoint.openConnection() as HttpURLConnection).apply {
@@ -416,18 +453,23 @@ class QiEngine private constructor(private val appContext: Context) {
                 doOutput = true
                 setRequestProperty("Content-Type", "application/json; charset=utf-8")
             }
+            activeConnection = conn
 
             val payload = JSONObject().apply {
                 put("model", "loyal")
                 put("stream", true)
+                put("max_tokens", 180)
                 put("temperature", 0.7)
-                put("top_p", 0.95)
+                put("top_p", 0.9)
+                put("chat_template_kwargs", JSONObject().apply {
+                    put("enable_thinking", false)
+                })
                 put("messages", JSONArray().apply {
                     put(JSONObject().apply {
                         put("role", "system")
                         put(
                             "content",
-                            "Você é o QI (Queiroz Intelligence), assistente pessoal local rodando no Android. Responda em português de forma clara, educada, objetiva e segura para toda a família. Nunca gere conteúdo sexual, violento ou ofensivo."
+                            "Você é o QI (Queiroz Intelligence), assistente de voz local no Android. Responda em português de forma clara e bem curta (no máximo 3 frases diretas), em texto simples sem tabelas, sem Markdown e sem símbolos como #, *, | ou `. Seja sempre educado e seguro para toda a família."
                         )
                     })
                     put(JSONObject().apply {
@@ -444,10 +486,9 @@ class QiEngine private constructor(private val appContext: Context) {
 
             if (conn.responseCode !in 200..299) return null
 
-            val full = StringBuilder()
             val sentenceBuf = StringBuilder()
             BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { reader ->
-                while (true) {
+                while (!cancelGenerationFlag.get()) {
                     val line = reader.readLine() ?: break
                     val trimmed = line.trim()
                     if (!trimmed.startsWith("data:")) continue
@@ -459,18 +500,25 @@ class QiEngine private constructor(private val appContext: Context) {
                     val snapshot = full.toString()
                     mainHandler.post { onStreamDelta(snapshot) }
 
-                    flushCompletedSentences(sentenceBuf)
+                    if (!cancelGenerationFlag.get()) {
+                        flushCompletedSentences(sentenceBuf)
+                    }
                 }
             }
             val tail = sentenceBuf.toString().trim()
-            if (tail.isNotEmpty()) {
+            if (tail.isNotEmpty() && !cancelGenerationFlag.get()) {
                 nativeEmitAudioSentence(tail, AUDIO_FLAG_FINAL)
             }
             full.toString().trim()
         } catch (e: Exception) {
-            Log.d(TAG, "Loyal 6GB local server unavailable (${e.message}); using Flash standalone")
-            null
+            if (cancelGenerationFlag.get()) {
+                full.toString().trim()
+            } else {
+                Log.d(TAG, "Local model unavailable (${e.message}); using Flash standalone")
+                null
+            }
         } finally {
+            activeConnection = null
             conn?.disconnect()
         }
     }

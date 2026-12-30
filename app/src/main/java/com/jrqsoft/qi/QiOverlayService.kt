@@ -108,10 +108,13 @@ class QiOverlayService : Service(), QiEngine.Listener {
     private var etInput: EditText? = null
     private var btnMic: ImageButton? = null
     private var btnMute: ImageButton? = null
+    private var btnSendView: ImageButton? = null
 
     private var speechRecognizer: SpeechRecognizer? = null
     private var isListening = false
     private var isSpeaking = false
+    private var isGenerating = false
+    private var isExpanded = false
     private var isPanelOpen = false
     private var lastPrompt: String = ""
     private var askSeq: Long = 0L
@@ -428,6 +431,7 @@ class QiOverlayService : Service(), QiEngine.Listener {
         btnMic = view.findViewById(R.id.btn_mic)
         btnMute = view.findViewById(R.id.btn_toggle_tts)
 
+        val btnExpand: ImageButton = view.findViewById(R.id.btn_expand)
         val btnMinimize: ImageButton = view.findViewById(R.id.btn_minimize)
         val btnCloseService: ImageButton = view.findViewById(R.id.btn_close_overlay)
         val btnSend: ImageButton = view.findViewById(R.id.btn_send)
@@ -438,11 +442,30 @@ class QiOverlayService : Service(), QiEngine.Listener {
         val btnCancelTeach: Button = view.findViewById(R.id.btn_teach_cancel)
         btnQuarantineCommit = btnCommit
         btnQuarantineTeach = btnTeach
+        btnSendView = btnSend
 
         updateMuteButtonUi()
+        updateSendStopButtonUi()
 
-        btnMinimize.setOnClickListener { closePanel() }
-        btnCloseService.setOnClickListener { stopSelf() }
+        btnExpand.setOnClickListener {
+            isExpanded = !isExpanded
+            scrollChat?.layoutParams = scrollChat?.layoutParams?.apply {
+                height = dp(currentChatHeightDp())
+            }
+            refreshPanelLayout()
+            scrollChatToBottom()
+        }
+
+        btnMinimize.setOnClickListener {
+            engine.cancelActiveGeneration()
+            isGenerating = false
+            updateSendStopButtonUi()
+            closePanel()
+        }
+        btnCloseService.setOnClickListener {
+            engine.cancelActiveGeneration()
+            stopSelf()
+        }
 
         btnMute?.setOnClickListener {
             val next = !QiPrefs.isTtsEnabled(this)
@@ -454,6 +477,13 @@ class QiOverlayService : Service(), QiEngine.Listener {
         btnMic?.setOnClickListener { toggleVoiceListening() }
 
         btnSend.setOnClickListener {
+            if (isGenerating) {
+                engine.cancelActiveGeneration()
+                isGenerating = false
+                updateSendStopButtonUi()
+                tvPanelLatency?.text = "⏹️ Interrompido"
+                return@setOnClickListener
+            }
             val text = etInput?.text?.toString()?.trim().orEmpty()
             if (text.isNotEmpty()) {
                 etInput?.setText("")
@@ -465,6 +495,11 @@ class QiOverlayService : Service(), QiEngine.Listener {
             if (actionId == EditorInfo.IME_ACTION_SEND ||
                 (event != null && event.keyCode == KeyEvent.KEYCODE_ENTER && event.action == KeyEvent.ACTION_DOWN)
             ) {
+                if (isGenerating) {
+                    engine.cancelActiveGeneration()
+                    isGenerating = false
+                    updateSendStopButtonUi()
+                }
                 val text = etInput?.text?.toString()?.trim().orEmpty()
                 if (text.isNotEmpty()) {
                     etInput?.setText("")
@@ -563,6 +598,19 @@ class QiOverlayService : Service(), QiEngine.Listener {
         val stamp: TextView?
     )
 
+    private fun currentChatHeightDp(): Int = if (isExpanded) 280 else 135
+
+    private fun updateSendStopButtonUi() {
+        val btn = btnSendView ?: return
+        if (isGenerating) {
+            btn.setBackgroundResource(R.drawable.bg_mic_active)
+            btn.setImageResource(R.drawable.ic_stop)
+        } else {
+            btn.setBackgroundResource(R.drawable.bg_send_circle)
+            btn.setImageResource(R.drawable.ic_send)
+        }
+    }
+
     private fun refreshPanelLayout() {
         panelView?.let { v ->
             v.requestLayout()
@@ -576,7 +624,7 @@ class QiOverlayService : Service(), QiEngine.Listener {
             quarantineBar?.visibility = View.GONE
         }
         scrollChat?.layoutParams = scrollChat?.layoutParams?.apply {
-            height = dp(if (visible) 80 else 135)
+            height = dp(if (visible) 80 else currentChatHeightDp())
         }
         refreshPanelLayout()
         scrollChatToBottom()
@@ -586,7 +634,7 @@ class QiOverlayService : Service(), QiEngine.Listener {
         quarantineBar?.visibility = View.GONE
         teachBox?.visibility = View.GONE
         scrollChat?.layoutParams = scrollChat?.layoutParams?.apply {
-            height = dp(135)
+            height = dp(currentChatHeightDp())
         }
         refreshPanelLayout()
     }
@@ -598,7 +646,7 @@ class QiOverlayService : Service(), QiEngine.Listener {
         }
         teachBox?.visibility = View.GONE
         scrollChat?.layoutParams = scrollChat?.layoutParams?.apply {
-            height = dp(135)
+            height = dp(currentChatHeightDp())
         }
         when (source) {
             QiAnswerSource.LOYAL_STREAM -> {
@@ -626,6 +674,8 @@ class QiOverlayService : Service(), QiEngine.Listener {
     private fun submitPrompt(prompt: String) {
         val currentSeq = ++askSeq
         lastPrompt = prompt
+        isGenerating = true
+        updateSendStopButtonUi()
         hideActionAndTeachBars()
         appendBubble(isUser = true, text = prompt, badge = null)
 
@@ -643,6 +693,8 @@ class QiOverlayService : Service(), QiEngine.Listener {
             },
             onComplete = { resp ->
                 if (currentSeq != askSeq) return@askRealtime
+                isGenerating = false
+                updateSendStopButtonUi()
                 val (cleanBody, certStamp) = QiSafety.splitAnswerAndStamp(resp.answer)
                 placeholder.body.text = cleanBody
                 if (certStamp != null) {

@@ -34,10 +34,15 @@ object QiSafety {
         return true
     }
 
-    /** Remove o rodapé do carimbo 🏅 antes de mandar para o sintetizador de voz TTS. */
+    /** Remove o rodapé do carimbo 🏅 e símbolos Markdown antes de mandar para o TTS. */
     fun stripCertStampForSpeech(text: String): String {
         val idx = text.indexOf("🏅")
-        return if (idx >= 0) text.substring(0, idx).trim() else text.trim()
+        val base = if (idx >= 0) text.substring(0, idx) else text
+        return base
+            .replace(Regex("[#*_`~|]+"), " ")
+            .replace(Regex("-{2,}"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
     }
 
     /** Separa o corpo da resposta e o carimbo certificado (se houver). */
