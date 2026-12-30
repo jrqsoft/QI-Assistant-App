@@ -47,7 +47,7 @@ import kotlin.math.abs
  * Foreground Service responsável pelo botão flutuante do QI sobre qualquer app do Android
  * e pelo painel de interação em tempo real (Voz pt-BR + Texto + Quarentena + Ensinar).
  */
-class QiOverlayService : Service(), QiEngine.Listener {
+class QiOverlayService : Service(), QiEngine.Listener, QiAccessibilityService.ScreenWatcher {
 
     companion object {
         const val ACTION_START = "com.jrqsoft.qi.action.START"
@@ -96,6 +96,9 @@ class QiOverlayService : Service(), QiEngine.Listener {
     private var tvPanelQiSize: TextView? = null
     private var tvPanelLatency: TextView? = null
     private var pbPanelFlash: ProgressBar? = null
+    private var btnScreenRead: Button? = null
+    private var btnScreenSend: Button? = null
+    private var btnScreenLive: Button? = null
     private var scrollChat: ScrollView? = null
     private var chatContainer: LinearLayout? = null
     private var quarantineBar: LinearLayout? = null
@@ -116,7 +119,9 @@ class QiOverlayService : Service(), QiEngine.Listener {
     private var isGenerating = false
     private var isExpanded = false
     private var isPanelOpen = false
+    private var isLiveAutoChat = false
     private var lastPrompt: String = ""
+    private var lastAnswer: String = ""
     private var askSeq: Long = 0L
     private var activeStreamTextView: TextView? = null
     private var latestStatus: QiStatus? = null
@@ -160,6 +165,7 @@ class QiOverlayService : Service(), QiEngine.Listener {
 
     override fun onDestroy() {
         isRunning = false
+        stopLiveAutoChat()
         stopVoiceListening()
         engine.removeListener(this)
         engine.stopSpeaking()
@@ -391,6 +397,7 @@ class QiOverlayService : Service(), QiEngine.Listener {
     }
 
     private fun closePanel() {
+        stopLiveAutoChat()
         stopVoiceListening()
         panelView?.visibility = View.GONE
         bubbleView?.visibility = View.VISIBLE
@@ -404,6 +411,9 @@ class QiOverlayService : Service(), QiEngine.Listener {
         tvPanelQiSize = view.findViewById(R.id.tv_panel_qi_size)
         tvPanelLatency = view.findViewById(R.id.tv_panel_latency)
         pbPanelFlash = view.findViewById(R.id.pb_panel_flash)
+        btnScreenRead = view.findViewById(R.id.btn_screen_read)
+        btnScreenSend = view.findViewById(R.id.btn_screen_send)
+        btnScreenLive = view.findViewById(R.id.btn_screen_live)
         scrollChat = view.findViewById(R.id.scroll_chat)
         chatContainer = view.findViewById(R.id.chat_container)
         chatContainer?.addOnLayoutChangeListener { _, _, _, _, bottom, _, _, _, oldBottom ->
@@ -446,6 +456,20 @@ class QiOverlayService : Service(), QiEngine.Listener {
 
         updateMuteButtonUi()
         updateSendStopButtonUi()
+        updateLiveButtonUi()
+
+        etInput?.setOnTouchListener { _, _ ->
+            setPanelFocusable(true)
+            false
+        }
+        etTeachAnswer?.setOnTouchListener { _, _ ->
+            setPanelFocusable(true)
+            false
+        }
+
+        btnScreenRead?.setOnClickListener { handleReadScreenClick() }
+        btnScreenSend?.setOnClickListener { handleSendScreenClick() }
+        btnScreenLive?.setOnClickListener { toggleLiveAutoChat() }
 
         btnExpand.setOnClickListener {
             isExpanded = !isExpanded
@@ -552,6 +576,7 @@ class QiOverlayService : Service(), QiEngine.Listener {
             engine.teachAndCommit(promptToTeach, ans) { ok ->
                 hideActionAndTeachBars()
                 if (ok) {
+                    lastAnswer = ans
                     appendBubble(
                         isUser = false,
                         text = ans,
@@ -567,8 +592,8 @@ class QiOverlayService : Service(), QiEngine.Listener {
         // Mensagem inicial de boas-vindas no chat flutuante
         appendBubble(
             isUser = false,
-            text = "QI pronto no Flash! Toque no microfone ou digite abaixo. Diga \"Oi\" ou \"Como você funciona\" para testar o HIT instantâneo.",
-            badge = "⚡ FLASH O(1) PRONTO"
+            text = "QI pronto no Flash! Toque no microfone, digite abaixo ou use 👁️ Ler Tela / 🤖 Ao Vivo para interagir no chat aberto embaixo.",
+            badge = "⚡ FLASH O(1) + AGENTE DE TELA"
         )
 
         val dm = resources.displayMetrics
@@ -600,6 +625,138 @@ class QiOverlayService : Service(), QiEngine.Listener {
 
     private fun currentChatHeightDp(): Int = if (isExpanded) 280 else 135
 
+    private fun setPanelFocusable(focusable: Boolean) {
+        val params = panelParams ?: return
+        val currentlyNotFocusable = (params.flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE) != 0
+        if (focusable && currentlyNotFocusable) {
+            params.flags = params.flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE.inv()
+            updateViewSafe(panelView, params)
+        } else if (!focusable && !currentlyNotFocusable) {
+            params.flags = params.flags or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+            updateViewSafe(panelView, params)
+        }
+    }
+
+    private fun openAccessibilitySettings() {
+        Toast.makeText(
+            this,
+            "Ative \"QI Assistente (Agente de Tela)\" na tela de Acessibilidade e volte.",
+            Toast.LENGTH_LONG
+        ).show()
+        try {
+            val intent = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(intent)
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun handleReadScreenClick() {
+        val acc = QiAccessibilityService.instance
+        if (acc == null) {
+            openAccessibilitySettings()
+            return
+        }
+        val read = acc.readLatestMessageFromTargetApp(skipRecentlySent = true)
+        if (read == null || read.latestMessage.isBlank()) {
+            appendSystemBadge("👁️ Nenhuma mensagem visível encontrada na tela abaixo.")
+            return
+        }
+        appendSystemBadge("👁️ Lido da tela (${read.packageName.substringAfterLast('.')}):")
+        submitPrompt(read.latestMessage, autoSendToScreen = false)
+    }
+
+    private fun handleSendScreenClick() {
+        if (QiPrefs.isKidsModeEnabled(this)) {
+            Toast.makeText(this, "🛡️ Modo Infantil bloqueia envio automático em outros apps.", Toast.LENGTH_LONG).show()
+            return
+        }
+        val acc = QiAccessibilityService.instance
+        if (acc == null) {
+            openAccessibilitySettings()
+            return
+        }
+        val text = lastAnswer.trim()
+        if (text.isEmpty()) {
+            Toast.makeText(this, "Faça uma pergunta ou leia a tela primeiro para ter uma resposta.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        sendAnswerToScreen(text)
+    }
+
+    private fun sendAnswerToScreen(replyText: String) {
+        val acc = QiAccessibilityService.instance ?: return
+        val clean = QiSafety.stripCertStampForSpeech(replyText).trim()
+        if (clean.isEmpty()) return
+
+        // Devolve foco ao app de chat abaixo (essencial no MIUI/HyperOS/Poco!) antes de digitar e clicar
+        setPanelFocusable(false)
+        mainHandler.postDelayed({
+            acc.sendReplyToTargetApp(clean) { res ->
+                mainHandler.post {
+                    appendSystemBadge(res.detail)
+                    if (!isLiveAutoChat) {
+                        mainHandler.postDelayed({ setPanelFocusable(true) }, 350L)
+                    }
+                }
+            }
+        }, 90L)
+    }
+
+    private fun toggleLiveAutoChat() {
+        if (isLiveAutoChat) {
+            stopLiveAutoChat()
+            appendSystemBadge("⏹️ Modo Ao Vivo pausado.")
+            return
+        }
+        if (QiPrefs.isKidsModeEnabled(this)) {
+            Toast.makeText(this, "🛡️ Modo Infantil bloqueia o Modo Ao Vivo.", Toast.LENGTH_LONG).show()
+            return
+        }
+        val acc = QiAccessibilityService.instance
+        if (acc == null) {
+            openAccessibilitySettings()
+            return
+        }
+        isLiveAutoChat = true
+        QiAccessibilityService.watcher = this
+        acc.startLiveWatch(initialSkipCurrent = true)
+        setPanelFocusable(false)
+        updateLiveButtonUi()
+        tvPanelLatency?.text = "🤖 Ao Vivo: vigiando tela..."
+        appendSystemBadge("🤖 Modo Ao Vivo ATIVO! Quando chegar mensagem nova na tela, o QI responde e clica em Enviar.")
+    }
+
+    private fun stopLiveAutoChat() {
+        isLiveAutoChat = false
+        QiAccessibilityService.watcher = null
+        QiAccessibilityService.instance?.stopLiveWatch()
+        setPanelFocusable(true)
+        updateLiveButtonUi()
+    }
+
+    private fun updateLiveButtonUi() {
+        val btn = btnScreenLive ?: return
+        if (isLiveAutoChat) {
+            btn.text = getString(R.string.btn_screen_live_stop)
+            btn.setBackgroundResource(R.drawable.bg_btn_danger)
+            btn.setTextColor(0xFFFFFFFF.toInt())
+        } else {
+            btn.text = getString(R.string.btn_screen_live)
+            btn.setBackgroundResource(R.drawable.bg_btn_secondary)
+            btn.setTextColor(ContextCompat.getColor(this, R.color.qi_amber))
+        }
+    }
+
+    override fun onStableIncomingMessage(packageName: String, message: String) {
+        mainHandler.post {
+            if (!isLiveAutoChat || isGenerating) return@post
+            appendSystemBadge("🤖 Nova mensagem (${packageName.substringAfterLast('.')}):")
+            submitPrompt(message, autoSendToScreen = true)
+        }
+    }
+
     private fun updateSendStopButtonUi() {
         val btn = btnSendView ?: return
         if (isGenerating) {
@@ -622,6 +779,7 @@ class QiOverlayService : Service(), QiEngine.Listener {
         teachBox?.visibility = if (visible) View.VISIBLE else View.GONE
         if (visible) {
             quarantineBar?.visibility = View.GONE
+            setPanelFocusable(true)
         }
         scrollChat?.layoutParams = scrollChat?.layoutParams?.apply {
             height = dp(if (visible) 80 else currentChatHeightDp())
@@ -671,7 +829,7 @@ class QiOverlayService : Service(), QiEngine.Listener {
         refreshPanelLayout()
     }
 
-    private fun submitPrompt(prompt: String) {
+    private fun submitPrompt(prompt: String, autoSendToScreen: Boolean = false) {
         val currentSeq = ++askSeq
         lastPrompt = prompt
         isGenerating = true
@@ -703,6 +861,14 @@ class QiOverlayService : Service(), QiEngine.Listener {
                 }
                 if (activeStreamTextView === placeholder.body) {
                     activeStreamTextView = null
+                }
+
+                val isRealAnswer = resp.source != QiAnswerSource.QUARANTINE_MISS &&
+                    !cleanBody.startsWith("Ainda não tenho essa resposta") &&
+                    !cleanBody.startsWith("🛡️") &&
+                    !cleanBody.startsWith("(Geração interrompida")
+                if (isRealAnswer) {
+                    lastAnswer = cleanBody
                 }
 
                 when (resp.source) {
@@ -738,6 +904,10 @@ class QiOverlayService : Service(), QiEngine.Listener {
                 }
                 showActionBarForResponse(resp.source)
                 scrollChatToBottom()
+
+                if (autoSendToScreen && isLiveAutoChat && isRealAnswer) {
+                    sendAnswerToScreen(cleanBody)
+                }
             }
         )
     }

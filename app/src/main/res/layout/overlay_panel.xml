@@ -112,6 +112,53 @@
             android:textSize="11sp" />
     </LinearLayout>
 
+    <!-- Barra do Agente de Tela (v0.3.0: Ler / Enviar / Conversa Ao Vivo) -->
+    <LinearLayout
+        android:id="@+id/screen_agent_bar"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="6dp"
+        android:orientation="horizontal">
+
+        <Button
+            android:id="@+id/btn_screen_read"
+            android:layout_width="0dp"
+            android:layout_height="30dp"
+            android:layout_weight="1"
+            android:background="@drawable/bg_btn_secondary"
+            android:padding="0dp"
+            android:text="@string/btn_screen_read"
+            android:textAllCaps="false"
+            android:textColor="@color/qi_cyan"
+            android:textSize="11sp" />
+
+        <Button
+            android:id="@+id/btn_screen_send"
+            android:layout_width="0dp"
+            android:layout_height="30dp"
+            android:layout_marginStart="5dp"
+            android:layout_weight="1"
+            android:background="@drawable/bg_btn_secondary"
+            android:padding="0dp"
+            android:text="@string/btn_screen_send"
+            android:textAllCaps="false"
+            android:textColor="@color/qi_emerald"
+            android:textSize="11sp" />
+
+        <Button
+            android:id="@+id/btn_screen_live"
+            android:layout_width="0dp"
+            android:layout_height="30dp"
+            android:layout_marginStart="5dp"
+            android:layout_weight="1"
+            android:background="@drawable/bg_btn_secondary"
+            android:padding="0dp"
+            android:text="@string/btn_screen_live"
+            android:textAllCaps="false"
+            android:textColor="@color/qi_amber"
+            android:textSize="11sp" />
+    </LinearLayout>
+
     <!-- Área de conversa em tempo real -->
     <ScrollView
         android:id="@+id/scroll_chat"
