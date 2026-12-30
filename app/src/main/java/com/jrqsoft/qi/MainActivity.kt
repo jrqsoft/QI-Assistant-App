@@ -79,10 +79,8 @@ class MainActivity : AppCompatActivity(), QiEngine.Listener, QiModelManager.List
     // Permissions & general settings
     private lateinit var tvOverlayStatus: TextView
     private lateinit var tvMicStatus: TextView
-    private lateinit var tvAccessibilityStatus: TextView
     private lateinit var btnGrantOverlay: Button
     private lateinit var btnGrantMic: Button
-    private lateinit var btnGrantAccessibility: Button
     private lateinit var btnToggleBubble: Button
 
     private lateinit var switchTts: Switch
@@ -191,10 +189,8 @@ class MainActivity : AppCompatActivity(), QiEngine.Listener, QiModelManager.List
 
         tvOverlayStatus = findViewById(R.id.tv_overlay_status)
         tvMicStatus = findViewById(R.id.tv_mic_status)
-        tvAccessibilityStatus = findViewById(R.id.tv_accessibility_status)
         btnGrantOverlay = findViewById(R.id.btn_grant_overlay)
         btnGrantMic = findViewById(R.id.btn_grant_mic)
-        btnGrantAccessibility = findViewById(R.id.btn_grant_accessibility)
         btnToggleBubble = findViewById(R.id.btn_toggle_bubble)
 
         switchTts = findViewById(R.id.switch_tts)
@@ -356,15 +352,6 @@ class MainActivity : AppCompatActivity(), QiEngine.Listener, QiModelManager.List
             } else {
                 Toast.makeText(this, R.string.toast_perms_ok, Toast.LENGTH_SHORT).show()
             }
-        }
-
-        btnGrantAccessibility.setOnClickListener {
-            Toast.makeText(
-                this,
-                "Em Acessibilidade -> Apps transferidos, ative \"QI Assistente (Agente de Tela)\".",
-                Toast.LENGTH_LONG
-            ).show()
-            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
         }
 
         btnToggleBubble.setOnClickListener {
@@ -857,17 +844,6 @@ class MainActivity : AppCompatActivity(), QiEngine.Listener, QiModelManager.List
             ContextCompat.getColor(this, if (micOk) R.color.qi_emerald else R.color.qi_amber)
         )
         btnGrantMic.isEnabled = !micOk
-
-        val accOk = QiAccessibilityService.isConnected()
-        tvAccessibilityStatus.text = if (accOk) {
-            "✅ Agente de Tela ativo (Ler, Digitar e Clicar liberado)"
-        } else {
-            "⚠️ Libere Acessibilidade para o QI ler chats e clicar em Enviar"
-        }
-        tvAccessibilityStatus.setTextColor(
-            ContextCompat.getColor(this, if (accOk) R.color.qi_emerald else R.color.qi_amber)
-        )
-        btnGrantAccessibility.isEnabled = true
     }
 
     private fun refreshBubbleButtonUi() {

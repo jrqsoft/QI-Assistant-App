@@ -514,24 +514,6 @@
                 android:textAllCaps="false"
                 android:textColor="@color/qi_text_primary"
                 android:textSize="13sp" />
-
-            <TextView
-                android:id="@+id/tv_accessibility_status"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="10dp"
-                android:textSize="13sp" />
-
-            <Button
-                android:id="@+id/btn_grant_accessibility"
-                android:layout_width="match_parent"
-                android:layout_height="38dp"
-                android:layout_marginTop="6dp"
-                android:background="@drawable/bg_btn_secondary"
-                android:text="@string/btn_grant_accessibility"
-                android:textAllCaps="false"
-                android:textColor="@color/qi_cyan"
-                android:textSize="13sp" />
         </LinearLayout>
 
         <!-- Card 6: Voz QIAU & Opções Avançadas -->
