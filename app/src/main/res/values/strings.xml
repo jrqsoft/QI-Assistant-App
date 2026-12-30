@@ -25,14 +25,18 @@
     <string name="badge_ready">⚡ Flash O(1) pronto</string>
     <string name="badge_listening">🎙️ Ouvindo você em tempo real...</string>
     <string name="badge_flash_hit">⚡ Flash HIT · %1$d µs</string>
+    <string name="badge_flash_ctx">⚡ Flash Contexto · %1$d µs</string>
     <string name="badge_loyal_streaming">🧠 Loyal 6GB gerando...</string>
     <string name="badge_loyal_done">🧠 Loyal 6GB · %1$d ms (Quarentena)</string>
-    <string name="badge_quarantine">🧪 Quarentena (não está no Flash)</string>
+    <string name="badge_quarantine">🧪 Ainda não está no Flash</string>
 
     <string name="quarantine_title">🧪 Resposta em Quarentena — gravar no Flash?</string>
+    <string name="quarantine_miss_title">🧠 Ainda não sei essa — quer me ensinar agora?</string>
+    <string name="quarantine_hit_title">⚡ Respondido do Flash — quer corrigir ou atualizar?</string>
     <string name="btn_commit">Sim, gravar</string>
-    <string name="btn_teach">Ensinar</string>
-    <string name="btn_discard">Não</string>
+    <string name="btn_teach">✏️ Ensinar resposta</string>
+    <string name="btn_reteach">✏️ Corrigir / Re-ensinar</string>
+    <string name="btn_discard">Fechar</string>
     <string name="teach_prompt_label">Ensinando resposta para: \"%1$s\"</string>
     <string name="teach_hint">Digite o que o QI deve responder da próxima vez...</string>
     <string name="btn_teach_save">Salvar no Flash</string>

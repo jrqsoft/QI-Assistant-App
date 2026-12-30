@@ -9,7 +9,7 @@ object QiPrefs {
     private const val KEY_LOYAL_ENABLED = "loyal_enabled"
     private const val KEY_LOYAL_URL = "loyal_url"
     private const val KEY_AUTO_START = "auto_start_boot"
-    private const val KEY_STARTER_SEEDED = "starter_seeded_v1"
+    private const val KEY_STARTER_SEEDED = "starter_seeded_v2"
 
     private fun prefs(context: Context): SharedPreferences =
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)

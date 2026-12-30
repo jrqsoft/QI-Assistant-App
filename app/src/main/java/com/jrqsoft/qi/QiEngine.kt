@@ -40,6 +40,7 @@ data class QiStatus(
 
 enum class QiAnswerSource {
     FLASH_HIT,
+    FLASH_CONTEXT_HIT,
     LOYAL_STREAM,
     QUARANTINE_MISS
 }
@@ -147,22 +148,31 @@ class QiEngine private constructor(private val appContext: Context) {
         }
     }
 
+    @Volatile
+    private var suppressTtsDuringSeed = false
+
     private fun seedStarterKnowledgeIfFirstRun() {
         if (QiPrefs.isStarterSeeded(appContext)) return
-        val status = nativeGetStatus()
-        if (status.isNotEmpty() && status[0] == 0L) {
+        suppressTtsDuringSeed = true
+        try {
             val starters = listOf(
                 "oi" to "Olá! Sou o QI, seu assistente local em tempo real. Tudo que você me ensinar fica gravado direto no Flash do seu celular.",
                 "olá" to "Olá! Sou o QI, rodando 100% local no seu Android. Pode falar ou digitar que eu respondo na hora!",
                 "bom dia" to "Bom dia! O QI está pronto no Flash. Como posso ajudar você hoje?",
+                "boa tarde" to "Boa tarde! O QI está ligado e pronto no Flash. Em que posso ajudar?",
+                "boa noite" to "Boa noite! O QI está pronto aqui no Flash do seu celular.",
                 "quem é você" to "Eu sou o QI, Queiroz Intelligence. Rodo direto no Flash do celular, respondo em microssegundos e aprendo com você sem depender da nuvem.",
                 "como você funciona" to "Eu transformo sua pergunta em um código de 64 bits, busco no meu cofre Flash em microssegundos e, se ainda não souber, você pode me ensinar na hora!"
             )
             for ((q, a) in starters) {
-                nativeTeachAndCommit(q, a)
+                if (!nativeLookupOnly(q).startsWith("1|")) {
+                    nativeTeachAndCommit(q, a)
+                }
             }
+            QiPrefs.markStarterSeeded(appContext)
+        } finally {
+            suppressTtsDuringSeed = false
         }
-        QiPrefs.markStarterSeeded(appContext)
     }
 
     private fun initTtsIfNeeded() {
@@ -213,6 +223,7 @@ class QiEngine private constructor(private val appContext: Context) {
      */
     @Keep
     fun onNativeAudioChunk(text: String, flags: Int) {
+        if (suppressTtsDuringSeed) return
         val clean = text.trim()
         if (clean.isEmpty()) return
         if (!QiPrefs.isTtsEnabled(appContext)) return
@@ -236,10 +247,10 @@ class QiEngine private constructor(private val appContext: Context) {
 
     /**
      * Consulta em tempo real:
-     *  1. Camada 0 + Camada 1: busca O(1) exata no Cofre Flash (microssegundos + QIAU imediato).
+     *  1. Camada 0 + Camada 1: busca O(1) exata (canônica) ou por contexto no Cofre Flash (+ QIAU imediato).
      *  2. Se MISS e Loyal 6GB local estiver ativo: faz streaming SSE e dispara frase a frase via QIAU,
      *     depois coloca o par (pergunta, resposta) na Quarentena (`staging.tdbl`) aguardando aprovação.
-     *  3. Se Loyal 6GB estiver offline/desativado: chama `nativeAsk()` que prepara Quarentena + modo Ensinar.
+     *  3. Se Loyal 6GB estiver offline/desativado: chama `nativeAsk()` para acionar o modo Ensinar.
      */
     fun askRealtime(
         rawPrompt: String,
@@ -253,7 +264,7 @@ class QiEngine private constructor(private val appContext: Context) {
             worker.execute {
                 flushNextAudio.set(true)
 
-                // 1. Tentativa exata no Cofre Flash O(1)
+                // 1. Tentativa no Cofre Flash (1 = O(1) exato canônico, 2 = contexto/palavras-chave)
                 val lookup = nativeLookupOnly(prompt)
                 val firstBar = lookup.indexOf('|')
                 val secondBar = if (firstBar >= 0) lookup.indexOf('|', firstBar + 1) else -1
@@ -261,7 +272,8 @@ class QiEngine private constructor(private val appContext: Context) {
                     val code = lookup.substring(0, firstBar)
                     val latencyUs = lookup.substring(firstBar + 1, secondBar).toLongOrNull() ?: 0L
                     val body = lookup.substring(secondBar + 1)
-                    if (code == "1" && body.isNotEmpty()) {
+                    if ((code == "1" || code == "2") && body.isNotEmpty()) {
+                        val src = if (code == "1") QiAnswerSource.FLASH_HIT else QiAnswerSource.FLASH_CONTEXT_HIT
                         val st = readStatusSync()
                         mainHandler.post {
                             notifyStatus(st)
@@ -269,7 +281,7 @@ class QiEngine private constructor(private val appContext: Context) {
                                 QiResponse(
                                     prompt = prompt,
                                     answer = body,
-                                    source = QiAnswerSource.FLASH_HIT,
+                                    source = src,
                                     latencyUs = latencyUs,
                                     awaitingApproval = false
                                 )

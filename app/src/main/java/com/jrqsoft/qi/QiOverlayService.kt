@@ -99,6 +99,9 @@ class QiOverlayService : Service(), QiEngine.Listener {
     private var scrollChat: ScrollView? = null
     private var chatContainer: LinearLayout? = null
     private var quarantineBar: LinearLayout? = null
+    private var tvQuarantineTitle: TextView? = null
+    private var btnQuarantineCommit: Button? = null
+    private var btnQuarantineTeach: Button? = null
     private var teachBox: LinearLayout? = null
     private var tvTeachPrompt: TextView? = null
     private var etTeachAnswer: EditText? = null
@@ -111,6 +114,7 @@ class QiOverlayService : Service(), QiEngine.Listener {
     private var isSpeaking = false
     private var isPanelOpen = false
     private var lastPrompt: String = ""
+    private var askSeq: Long = 0L
     private var activeStreamTextView: TextView? = null
     private var latestStatus: QiStatus? = null
 
@@ -400,6 +404,7 @@ class QiOverlayService : Service(), QiEngine.Listener {
         scrollChat = view.findViewById(R.id.scroll_chat)
         chatContainer = view.findViewById(R.id.chat_container)
         quarantineBar = view.findViewById(R.id.quarantine_bar)
+        tvQuarantineTitle = view.findViewById(R.id.tv_quarantine_title)
         teachBox = view.findViewById(R.id.teach_box)
         tvTeachPrompt = view.findViewById(R.id.tv_teach_prompt)
         etTeachAnswer = view.findViewById(R.id.et_teach_answer)
@@ -415,6 +420,8 @@ class QiOverlayService : Service(), QiEngine.Listener {
         val btnDiscard: Button = view.findViewById(R.id.btn_quarantine_discard)
         val btnSaveTeach: Button = view.findViewById(R.id.btn_teach_save)
         val btnCancelTeach: Button = view.findViewById(R.id.btn_teach_cancel)
+        btnQuarantineCommit = btnCommit
+        btnQuarantineTeach = btnTeach
 
         updateMuteButtonUi()
 
@@ -455,8 +462,7 @@ class QiOverlayService : Service(), QiEngine.Listener {
 
         btnCommit.setOnClickListener {
             engine.commitStaging { ok ->
-                quarantineBar?.visibility = View.GONE
-                teachBox?.visibility = View.GONE
+                hideActionAndTeachBars()
                 appendSystemBadge(
                     if (ok) "⚡ Gravado no Flash O(1)! Próxima vez responde em microssegundos."
                     else "Nenhum rascunho pendente para gravar."
@@ -466,21 +472,23 @@ class QiOverlayService : Service(), QiEngine.Listener {
 
         btnDiscard.setOnClickListener {
             engine.discardStaging {
-                quarantineBar?.visibility = View.GONE
-                teachBox?.visibility = View.GONE
-                appendSystemBadge("Descartado da quarentena. Cofre principal intacto.")
+                hideActionAndTeachBars()
             }
         }
 
         btnTeach.setOnClickListener {
+            if (lastPrompt.isBlank()) {
+                Toast.makeText(this, "Faça uma pergunta primeiro para ensinar o QI.", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
             tvTeachPrompt?.text = getString(R.string.teach_prompt_label, lastPrompt)
             etTeachAnswer?.setText("")
-            teachBox?.visibility = View.VISIBLE
+            setTeachBoxVisible(true)
             etTeachAnswer?.requestFocus()
         }
 
         btnCancelTeach.setOnClickListener {
-            teachBox?.visibility = View.GONE
+            setTeachBoxVisible(false)
         }
 
         btnSaveTeach.setOnClickListener {
@@ -489,11 +497,16 @@ class QiOverlayService : Service(), QiEngine.Listener {
                 Toast.makeText(this, R.string.toast_type_answer, Toast.LENGTH_SHORT).show()
                 return@setOnClickListener
             }
-            engine.teachAndCommit(lastPrompt, ans) { ok ->
-                teachBox?.visibility = View.GONE
-                quarantineBar?.visibility = View.GONE
+            val promptToTeach = lastPrompt
+            engine.teachAndCommit(promptToTeach, ans) { ok ->
+                hideActionAndTeachBars()
                 if (ok) {
-                    appendBubble(isUser = false, text = ans, badge = "⚡ ENSINADO & COMMITADO NO FLASH")
+                    appendBubble(
+                        isUser = false,
+                        text = ans,
+                        badge = "⚡ ENSINADO & GRAVADO NO FLASH O(1)"
+                    )
+                    appendSystemBadge("Pronto! Pergunte \"$promptToTeach\" de novo para testar o HIT instantâneo.")
                 } else {
                     appendSystemBadge("Erro ao gravar no Flash.")
                 }
@@ -503,7 +516,7 @@ class QiOverlayService : Service(), QiEngine.Listener {
         // Mensagem inicial de boas-vindas no chat flutuante
         appendBubble(
             isUser = false,
-            text = "QI pronto no Flash! Toque no microfone ou digite abaixo. Diga \"oi\" ou \"como você funciona\" para testar o HIT instantâneo.",
+            text = "QI pronto no Flash! Toque no microfone ou digite abaixo. Diga \"Oi\" ou \"Como você funciona\" para testar o HIT instantâneo.",
             badge = "⚡ FLASH O(1) PRONTO"
         )
 
@@ -518,7 +531,8 @@ class QiOverlayService : Service(), QiEngine.Listener {
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-            y = dp(44)
+            y = dp(32)
+            @Suppress("DEPRECATION")
             softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
         }
 
@@ -527,10 +541,66 @@ class QiOverlayService : Service(), QiEngine.Listener {
         panelParams = params
     }
 
-    private fun submitPrompt(prompt: String) {
-        lastPrompt = prompt
+    private fun refreshPanelLayout() {
+        panelView?.let { v ->
+            v.requestLayout()
+            updateViewSafe(v, panelParams)
+        }
+    }
+
+    private fun setTeachBoxVisible(visible: Boolean) {
+        teachBox?.visibility = if (visible) View.VISIBLE else View.GONE
+        if (visible) {
+            quarantineBar?.visibility = View.GONE
+        }
+        scrollChat?.layoutParams = scrollChat?.layoutParams?.apply {
+            height = dp(if (visible) 88 else 165)
+        }
+        refreshPanelLayout()
+        scrollChatToBottom()
+    }
+
+    private fun hideActionAndTeachBars() {
         quarantineBar?.visibility = View.GONE
         teachBox?.visibility = View.GONE
+        scrollChat?.layoutParams = scrollChat?.layoutParams?.apply {
+            height = dp(165)
+        }
+        refreshPanelLayout()
+    }
+
+    private fun showActionBarForResponse(source: QiAnswerSource) {
+        teachBox?.visibility = View.GONE
+        scrollChat?.layoutParams = scrollChat?.layoutParams?.apply {
+            height = dp(165)
+        }
+        when (source) {
+            QiAnswerSource.LOYAL_STREAM -> {
+                tvQuarantineTitle?.text = getString(R.string.quarantine_title)
+                btnQuarantineCommit?.visibility = View.VISIBLE
+                btnQuarantineTeach?.text = getString(R.string.btn_teach)
+                quarantineBar?.visibility = View.VISIBLE
+            }
+            QiAnswerSource.QUARANTINE_MISS -> {
+                tvQuarantineTitle?.text = getString(R.string.quarantine_miss_title)
+                btnQuarantineCommit?.visibility = View.GONE
+                btnQuarantineTeach?.text = getString(R.string.btn_teach)
+                quarantineBar?.visibility = View.VISIBLE
+            }
+            QiAnswerSource.FLASH_HIT, QiAnswerSource.FLASH_CONTEXT_HIT -> {
+                tvQuarantineTitle?.text = getString(R.string.quarantine_hit_title)
+                btnQuarantineCommit?.visibility = View.GONE
+                btnQuarantineTeach?.text = getString(R.string.btn_reteach)
+                quarantineBar?.visibility = View.VISIBLE
+            }
+        }
+        refreshPanelLayout()
+    }
+
+    private fun submitPrompt(prompt: String) {
+        val currentSeq = ++askSeq
+        lastPrompt = prompt
+        hideActionAndTeachBars()
         appendBubble(isUser = true, text = prompt, badge = null)
 
         val placeholder = appendBubble(isUser = false, text = "Consultando Flash O(1)...", badge = "⏳ QI")
@@ -539,29 +609,34 @@ class QiOverlayService : Service(), QiEngine.Listener {
         engine.askRealtime(
             rawPrompt = prompt,
             onStreamDelta = { partial ->
+                if (currentSeq != askSeq) return@askRealtime
                 activeStreamTextView?.text = partial
                 tvPanelLatency?.text = getString(R.string.badge_loyal_streaming)
                 scrollChatToBottom()
             },
             onComplete = { resp ->
-                activeStreamTextView?.text = resp.answer
-                activeStreamTextView = null
+                if (currentSeq != askSeq) return@askRealtime
+                placeholder.text = resp.answer
+                if (activeStreamTextView === placeholder) {
+                    activeStreamTextView = null
+                }
 
                 when (resp.source) {
                     QiAnswerSource.FLASH_HIT -> {
                         tvPanelLatency?.text = getString(R.string.badge_flash_hit, resp.latencyUs)
-                        quarantineBar?.visibility = View.GONE
+                    }
+                    QiAnswerSource.FLASH_CONTEXT_HIT -> {
+                        tvPanelLatency?.text = getString(R.string.badge_flash_ctx, resp.latencyUs)
                     }
                     QiAnswerSource.LOYAL_STREAM -> {
                         val ms = (resp.latencyUs / 1000L).coerceAtLeast(1L)
                         tvPanelLatency?.text = getString(R.string.badge_loyal_done, ms)
-                        quarantineBar?.visibility = View.VISIBLE
                     }
                     QiAnswerSource.QUARANTINE_MISS -> {
                         tvPanelLatency?.text = getString(R.string.badge_quarantine)
-                        quarantineBar?.visibility = View.VISIBLE
                     }
                 }
+                showActionBarForResponse(resp.source)
                 scrollChatToBottom()
             }
         )

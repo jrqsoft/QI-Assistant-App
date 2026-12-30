@@ -1,19 +1,30 @@
 /*
- * QI — Queiroz Intelligence (Android JNI Bridge)
+ * QI — Queiroz Intelligence (Android JNI Bridge — v0.1.1)
  * Bridges the real C11 QI core (Layer 0 opcode64, Layer 1 Transactional Flash Vault,
  * Zero-Copy QIAU Audio Hook, and Adaptive 1/8 RAM policy) to com.jrqsoft.qi.QiEngine.
+ *
+ * v0.1.1 fixes:
+ *  - PT-BR UTF-8 canonicalization (case-folding + accent-folding + punctuation trim)
+ *    so voice ("qual seu nome") and keyboard ("Qual é o seu nome?") hit the EXACT
+ *    same 64-bit seq_op64 in O(1) microseconds!
+ *  - Smart bag_op64 + word_ops[] fallback scan across committed .tdbl segments
+ *    when O(1) exact misses (returns "2|<us>|<answer>").
+ *  - Never stages the offline placeholder message as a CERTA answer (prevents
+ *    poisoning the Flash Vault and hiding the "Ensinar" banner).
  */
 
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
 
+#include <fcntl.h>
 #include <jni.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 #include "qi_audio_hook.h"
 #include "qi_prompt.h"
@@ -29,12 +40,101 @@ static jstring         g_utf8_name       = NULL;
 
 static qi_l1_table_t   g_prompt_tbl;
 static qi_vault_t     *g_vault           = NULL;
+static char            g_vault_dir[512]  = {0};
 static pthread_mutex_t g_vault_lock      = PTHREAD_MUTEX_INITIALIZER;
+
+static const char *const kOfflinePlaceholderPrefix =
+    "Ainda não tenho essa resposta gravada no Flash.";
 
 static uint64_t now_ns(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;
+}
+
+static int is_placeholder_response(const char *resp) {
+    if (!resp) return 1;
+    return strncmp(resp, kOfflinePlaceholderPrefix, strlen(kOfflinePlaceholderPrefix)) == 0;
+}
+
+/*
+ * Fast zero-allocation PT-BR UTF-8 canonicalizer for user prompts:
+ *  - ASCII A-Z -> a-z
+ *  - Latin-1/PT-BR UTF-8 accents (C3 80..BF) -> base ASCII lowercase (a/e/i/o/u/c/n)
+ *  - Strips punctuation (. , ; : ! ? - / ( ) [ ] " ')
+ *  - Collapses consecutive whitespace into single spaces and trims ends.
+ * Preserves 100% deterministic O(1) seq_op64 across typed & spoken variations!
+ */
+static size_t qi_canonicalize_prompt(const char *in, size_t in_len, char *out, size_t out_cap) {
+    if (!in || !out || out_cap == 0) return 0;
+    size_t w = 0;
+    int last_space = 1; /* trim leading spaces */
+
+    for (size_t i = 0; i < in_len && w + 1u < out_cap; ) {
+        uint8_t c = (uint8_t)in[i];
+        uint8_t mapped = 0;
+
+        /* 2-byte UTF-8 Latin-1 Supplement (Portuguese accents: 0xC3 0x80..0xBF) */
+        if (c == 0xC3u && i + 1u < in_len) {
+            uint8_t b = (uint8_t)in[i + 1u];
+            i += 2u;
+            switch (b) {
+                case 0x80: case 0x81: case 0x82: case 0x83: case 0x84: case 0x85:
+                case 0xA0: case 0xA1: case 0xA2: case 0xA3: case 0xA4: case 0xA5:
+                    mapped = 'a'; break;
+                case 0x87: case 0xA7:
+                    mapped = 'c'; break;
+                case 0x88: case 0x89: case 0x8A: case 0x8B:
+                case 0xA8: case 0xA9: case 0xAA: case 0xAB:
+                    mapped = 'e'; break;
+                case 0x8C: case 0x8D: case 0x8E: case 0x8F:
+                case 0xAC: case 0xAD: case 0xAE: case 0xAF:
+                    mapped = 'i'; break;
+                case 0x91: case 0xB1:
+                    mapped = 'n'; break;
+                case 0x92: case 0x93: case 0x94: case 0x95: case 0x96:
+                case 0xB2: case 0xB3: case 0xB4: case 0xB5: case 0xB6:
+                    mapped = 'o'; break;
+                case 0x99: case 0x9A: case 0x9B: case 0x9C:
+                case 0xB9: case 0xBA: case 0xBB: case 0xBC:
+                    mapped = 'u'; break;
+                default:
+                    mapped = 0; break;
+            }
+        } else {
+            i += 1u;
+            if (c <= 0x20u) {
+                if (!last_space) {
+                    out[w++] = ' ';
+                    last_space = 1;
+                }
+                continue;
+            }
+            if (g_prompt_tbl.is_punct[c]) {
+                if (!last_space) {
+                    out[w++] = ' ';
+                    last_space = 1;
+                }
+                continue;
+            }
+            if (c >= 'A' && c <= 'Z') {
+                mapped = (uint8_t)(c + 32u);
+            } else {
+                mapped = c;
+            }
+        }
+
+        if (mapped != 0) {
+            out[w++] = (char)mapped;
+            last_space = 0;
+        }
+    }
+
+    while (w > 0 && out[w - 1u] == ' ') {
+        w--;
+    }
+    out[w] = '\0';
+    return w;
 }
 
 /*
@@ -54,7 +154,6 @@ static jstring new_jstring_utf8(JNIEnv *env, const char *data, size_t len) {
             if (s) return s;
         }
     }
-    /* Fallback to NUL-terminated NewStringUTF */
     char *tmp = (char *)malloc(len + 1u);
     if (!tmp) return (*env)->NewStringUTF(env, "");
     memcpy(tmp, data, len);
@@ -88,6 +187,179 @@ static void on_qiau_audio_cb(const qi_audio_span_t *span, void *user_ctx) {
     if (attached) {
         (*g_jvm)->DetachCurrentThread(g_jvm);
     }
+}
+
+/*
+ * Context / semantic keyword fallback across the active committed .tdbl segment
+ * when O(1) exact lookup misses (e.g. user taught "qual o telefone da pizzaria"
+ * and asks "telefone da pizzaria"). Uses bag_op64 and word_ops[] overlap.
+ * Latest committed matching lesson wins ties.
+ */
+static int lookup_similar_in_active_segment(const qi_prompt_sig_t *qsig,
+                                            char **out_resp,
+                                            size_t *out_len) {
+    *out_resp = NULL;
+    *out_len = 0;
+    if (!g_vault || !qsig || qsig->word_op_count == 0) return 0;
+
+    qi_vault_status_t st;
+    qi_vault_get_status(g_vault, &st);
+    if (st.segment_count == 0 || st.active_seg_name[0] == '\0') return 0;
+    /* Keep fallback sub-millisecond on large vaults */
+    if (st.committed_records > 20000u) return 0;
+
+    char seg_path[640];
+    snprintf(seg_path, sizeof(seg_path), "%s/%s", g_vault_dir, st.active_seg_name);
+    int fd = open(seg_path, O_RDONLY);
+    if (fd < 0) return 0;
+
+    qi_learn_file_hdr_t fhdr;
+    if (pread(fd, &fhdr, sizeof(fhdr), 0) != (ssize_t)sizeof(fhdr) ||
+        memcmp(fhdr.magic, QI_LEARN_MAGIC, 8) != 0) {
+        close(fd);
+        return 0;
+    }
+
+    uint64_t off = sizeof(fhdr);
+    uint64_t file_limit = st.active_seg_bytes;
+    uint32_t best_score = 0;
+    uint64_t best_resp_off = 0;
+    uint32_t best_resp_len = 0;
+
+    while (off + sizeof(qi_learn_rec_hdr_t) <= file_limit) {
+        qi_learn_rec_hdr_t rh;
+        if (pread(fd, &rh, sizeof(rh), (off_t)off) != (ssize_t)sizeof(rh)) break;
+        if (rh.word_op_count > QI_MAX_INDEX_WORDS) break;
+
+        uint64_t wbytes = (uint64_t)rh.word_op_count * sizeof(uint64_t);
+        uint64_t rec_sz = sizeof(rh) + wbytes + rh.prompt_len + rh.response_len + rh.correction_len;
+        if (off + rec_sz > file_limit) break;
+
+        if (rh.verdict == QI_VERDICT_CERTA && rh.confidence > 0 && rh.response_len > 0) {
+            uint32_t score = 0;
+
+            if (rh.bag_op64 == qsig->bag_op64 && qsig->bag_op64 != 0) {
+                score = 5000u;
+            } else if (rh.word_op_count > 0) {
+                uint64_t rec_ops[QI_MAX_INDEX_WORDS];
+                if (pread(fd, rec_ops, (size_t)wbytes, (off_t)(off + sizeof(rh))) == (ssize_t)wbytes) {
+                    qi_prompt_sig_t rsig;
+                    memset(&rsig, 0, sizeof(rsig));
+                    rsig.word_op_count = rh.word_op_count;
+                    memcpy(rsig.word_ops, rec_ops, (size_t)wbytes);
+
+                    uint32_t overlap = qi_prompt_word_overlap(qsig, &rsig);
+                    if (overlap > 0) {
+                        uint32_t q_cov = (overlap * 100u) / qsig->word_op_count;
+                        uint32_t r_cov = (overlap * 100u) / rsig.word_op_count;
+                        /* Require solid bidirectional keyword match (>= 60% of one and >= 50% of the other) */
+                        if ((q_cov >= 60u && r_cov >= 50u) || (r_cov >= 60u && q_cov >= 50u)) {
+                            score = overlap * 200u + q_cov + r_cov;
+                        }
+                    }
+                }
+            }
+
+            if (score > 0 && score >= best_score) {
+                /* Verify it's not an old v0.1.0 poisoned placeholder before accepting */
+                uint64_t resp_off = off + sizeof(rh) + wbytes + rh.prompt_len;
+                char probe[64];
+                size_t probe_len = rh.response_len < (sizeof(probe) - 1u) ? rh.response_len : (sizeof(probe) - 1u);
+                if (pread(fd, probe, probe_len, (off_t)resp_off) == (ssize_t)probe_len) {
+                    probe[probe_len] = '\0';
+                    if (!is_placeholder_response(probe)) {
+                        best_score = score;
+                        best_resp_off = resp_off;
+                        best_resp_len = rh.response_len;
+                    }
+                }
+            }
+        }
+
+        off += rec_sz;
+    }
+
+    int found = 0;
+    if (best_score > 0 && best_resp_len > 0) {
+        char *buf = (char *)malloc((size_t)best_resp_len + 1u);
+        if (buf && pread(fd, buf, best_resp_len, (off_t)best_resp_off) == (ssize_t)best_resp_len) {
+            buf[best_resp_len] = '\0';
+            *out_resp = buf;
+            *out_len = best_resp_len;
+            found = 1;
+        } else {
+            free(buf);
+        }
+    }
+
+    close(fd);
+    return found;
+}
+
+/*
+ * Performs two-stage lookup under g_vault_lock:
+ *  1) O(1) exact lookup on canonicalized prompt (and raw prompt for v0.1.0 compatibility)
+ *  2) Bag/word_ops context lookup if exact misses
+ * Returns: 1 = exact O(1) HIT, 2 = context HIT, 0 = MISS.
+ */
+static int vault_lookup_smart_locked(const char *raw_q,
+                                     size_t raw_len,
+                                     uint64_t *out_seq_op64,
+                                     char **out_resp,
+                                     size_t *out_resp_len) {
+    *out_resp = NULL;
+    *out_resp_len = 0;
+
+    char canon_buf[2048];
+    size_t canon_len = qi_canonicalize_prompt(raw_q, raw_len, canon_buf, sizeof(canon_buf));
+
+    qi_prompt_sig_t canon_sig;
+    qi_prompt_analyze(&g_prompt_tbl, (const uint8_t *)canon_buf, canon_len, &canon_sig);
+    if (out_seq_op64) *out_seq_op64 = canon_sig.seq_op64;
+
+    /* 1a. O(1) exact lookup on canonical key */
+    qi_learn_hit_t hit;
+    memset(&hit, 0, sizeof(hit));
+    int found = qi_vault_lookup_exact(g_vault, &canon_sig, false, &hit);
+    if (found == 1 && hit.response != NULL && !is_placeholder_response(hit.response)) {
+        size_t rlen = strlen(hit.response);
+        char *copy = (char *)malloc(rlen + 1u);
+        if (copy) {
+            memcpy(copy, hit.response, rlen + 1u);
+            *out_resp = copy;
+            *out_resp_len = rlen;
+            qi_learn_hit_free(&hit);
+            return 1;
+        }
+    }
+    if (found == 1) qi_learn_hit_free(&hit);
+
+    /* 1b. Backward-compat O(1) exact lookup on raw un-normalized prompt (from v0.1.0) */
+    if (canon_len != raw_len || memcmp(canon_buf, raw_q, raw_len) != 0) {
+        qi_prompt_sig_t raw_sig;
+        qi_prompt_analyze(&g_prompt_tbl, (const uint8_t *)raw_q, raw_len, &raw_sig);
+        memset(&hit, 0, sizeof(hit));
+        found = qi_vault_lookup_exact(g_vault, &raw_sig, false, &hit);
+        if (found == 1 && hit.response != NULL && !is_placeholder_response(hit.response)) {
+            size_t rlen = strlen(hit.response);
+            char *copy = (char *)malloc(rlen + 1u);
+            if (copy) {
+                memcpy(copy, hit.response, rlen + 1u);
+                *out_resp = copy;
+                *out_resp_len = rlen;
+                qi_learn_hit_free(&hit);
+                return 1;
+            }
+        }
+        if (found == 1) qi_learn_hit_free(&hit);
+    }
+
+    /* 2. Smart bag/word_ops context lookup */
+    if (lookup_similar_in_active_segment(&canon_sig, out_resp, out_resp_len) == 1) {
+        return 2;
+    }
+
+    return 0;
 }
 
 JNIEXPORT jboolean JNICALL
@@ -133,6 +405,7 @@ Java_com_jrqsoft_qi_QiEngine_nativeInit(JNIEnv *env, jobject thiz, jstring vault
         qi_vault_close(g_vault);
         g_vault = NULL;
     }
+    snprintf(g_vault_dir, sizeof(g_vault_dir), "%s", dir);
     int rc = qi_vault_open(dir, &g_prompt_tbl, 0, &g_vault);
 
     (*env)->ReleaseStringUTFChars(env, vaultDir, dir);
@@ -147,8 +420,8 @@ Java_com_jrqsoft_qi_QiEngine_nativeInit(JNIEnv *env, jobject thiz, jstring vault
 
 /*
  * Retorna: "ESTADO|RESPOSTA"
- *   1 = CERTA (HIT exato no Flash commitado)
- *   3 = QUARENTENA (Novo — colocado em staging aguardando aprovação do usuário)
+ *   1 = CERTA (HIT exato ou contexto no Flash commitado)
+ *   3 = MISS (não gravado no Flash — NÃO polui staging com mensagem de placeholder!)
  */
 JNIEXPORT jstring JNICALL
 Java_com_jrqsoft_qi_QiEngine_nativeAsk(JNIEnv *env, jobject thiz, jstring prompt) {
@@ -168,46 +441,22 @@ Java_com_jrqsoft_qi_QiEngine_nativeAsk(JNIEnv *env, jobject thiz, jstring prompt
         return new_jstring_utf8(env, err, strlen(err));
     }
 
-    /* Camada 0: Gera assinatura de 64 bits (seq_op64 + bag_op64 + word_ops) */
-    qi_prompt_sig_t sig;
-    qi_prompt_analyze(&g_prompt_tbl, (const uint8_t *)q, q_len, &sig);
-
-    /* Camada 1: Busca O(1) exata (false = ignora quarentena pendente) */
-    qi_learn_hit_t hit;
-    memset(&hit, 0, sizeof(hit));
-    int found = qi_vault_lookup_exact(g_vault, &sig, false, &hit);
-
+    uint64_t seq_op64 = 0;
     char *resp_copy = NULL;
     size_t resp_len = 0;
+    int hit_kind = vault_lookup_smart_locked(q, q_len, &seq_op64, &resp_copy, &resp_len);
+
     int state_code = 3;
     uint32_t audio_flags = 0;
 
-    if (found == 1 && hit.response != NULL) {
+    if (hit_kind > 0 && resp_copy != NULL) {
         state_code = 1;
         audio_flags = QI_AUDIO_FLAG_CACHE_HIT;
-        resp_len = strlen(hit.response);
-        resp_copy = (char *)malloc(resp_len + 1u);
-        if (resp_copy) {
-            memcpy(resp_copy, hit.response, resp_len + 1u);
-        }
-        qi_learn_hit_free(&hit);
     } else {
-        if (found == 1) {
-            qi_learn_hit_free(&hit);
-        }
-
-        /*
-         * MISS no Flash:
-         * Limpa qualquer staging anterior pendente e coloca a nova resposta
-         * em quarentena (`staging.tdbl`) para o usuário decidir se grava!
-         */
+        /* MISS no Flash: limpa qualquer staging anterior, SEM gravar placeholder como CERTA! */
         qi_vault_discard(g_vault);
-
         const char *nova_resp =
             "Ainda não tenho essa resposta gravada no Flash. Toque em 'Ensinar' para me dizer o que responder da próxima vez.";
-        uint32_t stage_pos = 0;
-        qi_vault_stage(g_vault, QI_VERDICT_CERTA, 100, q, nova_resp, NULL, &stage_pos);
-
         state_code = 3;
         audio_flags = 0;
         resp_len = strlen(nova_resp);
@@ -225,8 +474,8 @@ Java_com_jrqsoft_qi_QiEngine_nativeAsk(JNIEnv *env, jobject thiz, jstring prompt
         return new_jstring_utf8(env, oom, strlen(oom));
     }
 
-    /* Dispara áudio instantâneo via QIAU fora do mutex (sem risco de deadlock) */
-    qi_audio_emit_sentences(resp_copy, resp_len, sig.seq_op64, audio_flags);
+    /* Dispara áudio instantâneo via QIAU fora do mutex */
+    qi_audio_emit_sentences(resp_copy, resp_len, seq_op64, audio_flags);
 
     size_t total_len = resp_len + 2u;
     char *out_buf = (char *)malloc(total_len + 1u);
@@ -247,9 +496,10 @@ Java_com_jrqsoft_qi_QiEngine_nativeAsk(JNIEnv *env, jobject thiz, jstring prompt
 }
 
 /*
- * Versão rápida somente-consulta (sem falar nem sobrescrever staging se der MISS),
- * útil quando o Loyal 6GB local está ativo como Camada 2 antes do fallback offline.
- * Retorna "1|<us>|<resposta>" em HIT exato (e já dispara QIAU), ou "0|<us>|" em MISS.
+ * Consulta rápida sem poluir staging:
+ *   "1|<us>|<resposta>" = HIT O(1) exato (canônico ou raw) + já dispara QIAU
+ *   "2|<us>|<resposta>" = HIT por contexto/palavras-chave no Flash + já dispara QIAU
+ *   "0|<us>|"           = MISS
  */
 JNIEXPORT jstring JNICALL
 Java_com_jrqsoft_qi_QiEngine_nativeLookupOnly(JNIEnv *env, jobject thiz, jstring prompt) {
@@ -266,34 +516,19 @@ Java_com_jrqsoft_qi_QiEngine_nativeLookupOnly(JNIEnv *env, jobject thiz, jstring
     }
 
     uint64_t t0 = now_ns();
-    qi_prompt_sig_t sig;
-    qi_prompt_analyze(&g_prompt_tbl, (const uint8_t *)q, q_len, &sig);
-
-    qi_learn_hit_t hit;
-    memset(&hit, 0, sizeof(hit));
-    int found = qi_vault_lookup_exact(g_vault, &sig, false, &hit);
-    uint64_t elapsed_us = (now_ns() - t0) / 1000u;
-
+    uint64_t seq_op64 = 0;
     char *resp_copy = NULL;
     size_t resp_len = 0;
-    if (found == 1 && hit.response != NULL) {
-        resp_len = strlen(hit.response);
-        resp_copy = (char *)malloc(resp_len + 1u);
-        if (resp_copy) {
-            memcpy(resp_copy, hit.response, resp_len + 1u);
-        }
-        qi_learn_hit_free(&hit);
-    } else if (found == 1) {
-        qi_learn_hit_free(&hit);
-    }
+    int hit_kind = vault_lookup_smart_locked(q, q_len, &seq_op64, &resp_copy, &resp_len);
+    uint64_t elapsed_us = (now_ns() - t0) / 1000u;
 
     pthread_mutex_unlock(&g_vault_lock);
     (*env)->ReleaseStringUTFChars(env, prompt, q);
 
     char hdr[64];
-    if (resp_copy) {
-        qi_audio_emit_sentences(resp_copy, resp_len, sig.seq_op64, QI_AUDIO_FLAG_CACHE_HIT);
-        int hlen = snprintf(hdr, sizeof(hdr), "1|%llu|", (unsigned long long)elapsed_us);
+    if (hit_kind > 0 && resp_copy) {
+        qi_audio_emit_sentences(resp_copy, resp_len, seq_op64, QI_AUDIO_FLAG_CACHE_HIT);
+        int hlen = snprintf(hdr, sizeof(hdr), "%d|%llu|", hit_kind, (unsigned long long)elapsed_us);
         size_t total = (size_t)hlen + resp_len;
         char *buf = (char *)malloc(total + 1u);
         jstring res;
@@ -314,7 +549,7 @@ Java_com_jrqsoft_qi_QiEngine_nativeLookupOnly(JNIEnv *env, jobject thiz, jstring
     return new_jstring_utf8(env, hdr, (size_t)hlen);
 }
 
-/* Coloca uma resposta gerada (ex.: Loyal 6GB) na quarentena staging.tdbl aguardando aprovação */
+/* Coloca uma resposta real (ex.: Loyal 6GB) na quarentena staging.tdbl sob chave canônica */
 JNIEXPORT jboolean JNICALL
 Java_com_jrqsoft_qi_QiEngine_nativeStage(JNIEnv *env, jobject thiz, jstring prompt, jstring answer) {
     (void)thiz;
@@ -326,12 +561,16 @@ Java_com_jrqsoft_qi_QiEngine_nativeStage(JNIEnv *env, jobject thiz, jstring prom
         return JNI_FALSE;
     }
 
+    char canon_buf[2048];
+    size_t canon_len = qi_canonicalize_prompt(q, strlen(q), canon_buf, sizeof(canon_buf));
+    const char *key = (canon_len > 0) ? canon_buf : q;
+
     pthread_mutex_lock(&g_vault_lock);
     int rc = -1;
-    if (g_vault) {
+    if (g_vault && !is_placeholder_response(a)) {
         qi_vault_discard(g_vault);
         uint32_t pos = 0;
-        rc = qi_vault_stage(g_vault, QI_VERDICT_CERTA, 100, q, a, NULL, &pos);
+        rc = qi_vault_stage(g_vault, QI_VERDICT_CERTA, 100, key, a, NULL, &pos);
     }
     pthread_mutex_unlock(&g_vault_lock);
 
@@ -386,7 +625,7 @@ Java_com_jrqsoft_qi_QiEngine_nativeDiscard(JNIEnv *env, jobject thiz) {
     return (rc == 0) ? JNI_TRUE : JNI_FALSE;
 }
 
-/* Permite ao usuário comum ensinar a resposta certa e já fazer commit no Flash */
+/* Permite ao usuário comum ensinar a resposta certa e já fazer commit no Flash sob chave canônica */
 JNIEXPORT jboolean JNICALL
 Java_com_jrqsoft_qi_QiEngine_nativeTeachAndCommit(JNIEnv *env, jobject thiz, jstring prompt, jstring answer) {
     (void)thiz;
@@ -398,13 +637,17 @@ Java_com_jrqsoft_qi_QiEngine_nativeTeachAndCommit(JNIEnv *env, jobject thiz, jst
         return JNI_FALSE;
     }
 
+    char canon_buf[2048];
+    size_t canon_len = qi_canonicalize_prompt(q, strlen(q), canon_buf, sizeof(canon_buf));
+    const char *key = (canon_len > 0) ? canon_buf : q;
+
     pthread_mutex_lock(&g_vault_lock);
     int rc = -1;
     uint32_t committed = 0;
-    if (g_vault) {
+    if (g_vault && !is_placeholder_response(a)) {
         qi_vault_discard(g_vault);
         uint32_t pos = 0;
-        rc = qi_vault_stage(g_vault, QI_VERDICT_CERTA, 100, q, a, NULL, &pos);
+        rc = qi_vault_stage(g_vault, QI_VERDICT_CERTA, 100, key, a, NULL, &pos);
         if (rc == 0) {
             rc = qi_vault_commit(g_vault, &committed);
         }
