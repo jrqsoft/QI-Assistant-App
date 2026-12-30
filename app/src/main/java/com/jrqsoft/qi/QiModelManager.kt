@@ -329,8 +329,7 @@ class QiModelManager private constructor(private val appContext: Context) {
                     "--ctx-size", spec.ctxSize.toString(),
                     "--threads", threads.toString(),
                     "--gpu-layers", "0",
-                    "--no-mlock",
-                    "--mmap",
+                    "--no-webui",
                     "--host", "127.0.0.1",
                     "--port", "8080"
                 )
@@ -377,9 +376,9 @@ class QiModelManager private constructor(private val appContext: Context) {
                     }
                 }
 
-                // Aguarda /health responder 200 OK (até 60s para modelos de 6 GB)
+                // Aguarda /health responder 200 OK (até 120s para modelos de 6 GB)
                 var ready = false
-                val deadline = System.currentTimeMillis() + 60_000L
+                val deadline = System.currentTimeMillis() + 120_000L
                 while (System.currentTimeMillis() < deadline) {
                     if (!proc.isAlive) {
                         throw IllegalStateException(
