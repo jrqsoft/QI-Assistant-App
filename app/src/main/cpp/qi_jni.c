@@ -57,13 +57,25 @@ static int is_placeholder_response(const char *resp) {
     return strncmp(resp, kOfflinePlaceholderPrefix, strlen(kOfflinePlaceholderPrefix)) == 0;
 }
 
+static int is_ascii_digit(uint8_t c) {
+    return (c >= '0' && c <= '9');
+}
+
+static int has_non_commutative_math_op(const char *s, size_t len) {
+    for (size_t i = 0; i < len; ++i) {
+        if (s[i] == '-' || s[i] == '/') return 1;
+    }
+    return 0;
+}
+
 /*
  * Fast zero-allocation PT-BR UTF-8 canonicalizer for user prompts:
  *  - ASCII A-Z -> a-z
  *  - Latin-1/PT-BR UTF-8 accents (C3 80..BF) -> base ASCII lowercase (a/e/i/o/u/c/n)
- *  - Strips punctuation (. , ; : ! ? - / ( ) [ ] " ')
- *  - Collapses consecutive whitespace into single spaces and trims ends.
- * Preserves 100% deterministic O(1) seq_op64 across typed & spoken variations!
+ *  - Separates arithmetic operators between digits (`7x8` -> `7 x 8`, `7+8` -> `7 + 8`,
+ *    `10-3` -> `10 - 3`, `10/2` -> `10 / 2`) so `7x8` == `7 x 8` in O(1) AND
+ *    commutative `8x7` hits `bag_op64` context in ~20 us!
+ *  - Strips non-math punctuation (. , ; : ! ? ( ) [ ] " ') and collapses spaces.
  */
 static size_t qi_canonicalize_prompt(const char *in, size_t in_len, char *out, size_t out_cap) {
     if (!in || !out || out_cap == 0) return 0;
@@ -98,11 +110,16 @@ static size_t qi_canonicalize_prompt(const char *in, size_t in_len, char *out, s
                 case 0x99: case 0x9A: case 0x9B: case 0x9C:
                 case 0xB9: case 0xBA: case 0xBB: case 0xBC:
                     mapped = 'u'; break;
+                case 0x97: /* UTF-8 multiplication sign × -> 'x' */
+                    mapped = 'x'; break;
                 default:
                     mapped = 0; break;
             }
         } else {
+            uint8_t prev_c = (i > 0) ? (uint8_t)in[i - 1u] : 0;
+            uint8_t next_c = (i + 1u < in_len) ? (uint8_t)in[i + 1u] : 0;
             i += 1u;
+
             if (c <= 0x20u) {
                 if (!last_space) {
                     out[w++] = ' ';
@@ -110,6 +127,27 @@ static size_t qi_canonicalize_prompt(const char *in, size_t in_len, char *out, s
                 }
                 continue;
             }
+
+            /* Preserve & space-separate arithmetic operators when used in math expressions */
+            int is_math_x = ((c == 'x' || c == 'X') && is_ascii_digit(prev_c) && is_ascii_digit(next_c));
+            int is_math_op = (c == '+' || c == '*' ||
+                              ((c == '-' || c == '/') &&
+                               (is_ascii_digit(prev_c) || is_ascii_digit(next_c) || prev_c == ' ' || next_c == ' ')));
+            if (is_math_x || is_math_op) {
+                uint8_t op = (c == '*' || c == 'X') ? 'x' : c;
+                if (!last_space && w + 1u < out_cap) {
+                    out[w++] = ' ';
+                }
+                if (w + 1u < out_cap) {
+                    out[w++] = (char)op;
+                }
+                if (w + 1u < out_cap) {
+                    out[w++] = ' ';
+                    last_space = 1;
+                }
+                continue;
+            }
+
             if (g_prompt_tbl.is_punct[c]) {
                 if (!last_space) {
                     out[w++] = ' ';
@@ -125,6 +163,18 @@ static size_t qi_canonicalize_prompt(const char *in, size_t in_len, char *out, s
         }
 
         if (mapped != 0) {
+            /* Also space-separate UTF-8 multiplication sign × between digits/spaces */
+            if (mapped == 'x' && w > 0 && is_ascii_digit((uint8_t)out[w - 1u])) {
+                if (w + 2u < out_cap) {
+                    out[w++] = ' ';
+                    out[w++] = 'x';
+                    if (w + 1u < out_cap) {
+                        out[w++] = ' ';
+                        last_space = 1;
+                    }
+                }
+                continue;
+            }
             out[w++] = (char)mapped;
             last_space = 0;
         }
@@ -334,7 +384,7 @@ static int vault_lookup_smart_locked(const char *raw_q,
     }
     if (found == 1) qi_learn_hit_free(&hit);
 
-    /* 1b. Backward-compat O(1) exact lookup on raw un-normalized prompt (from v0.1.0) */
+    /* 1b. Backward-compat O(1) exact lookup on raw un-normalized prompt (from v0.1.0/v0.1.2) */
     if (canon_len != raw_len || memcmp(canon_buf, raw_q, raw_len) != 0) {
         qi_prompt_sig_t raw_sig;
         qi_prompt_analyze(&g_prompt_tbl, (const uint8_t *)raw_q, raw_len, &raw_sig);
@@ -354,9 +404,86 @@ static int vault_lookup_smart_locked(const char *raw_q,
         if (found == 1) qi_learn_hit_free(&hit);
     }
 
-    /* 2. Smart bag/word_ops context lookup */
-    if (lookup_similar_in_active_segment(&canon_sig, out_resp, out_resp_len) == 1) {
-        return 2;
+    /* 1c. Backward-compat O(1) compact math form ("7 x 8" -> "7x8" and swapped "8 x 7" -> "7x8") */
+    {
+        char compact[2048];
+        size_t cw = 0;
+        for (size_t i = 0; i < canon_len && cw + 1u < sizeof(compact); ++i) {
+            if (canon_buf[i] == ' ' && i > 0 && i + 1u < canon_len) {
+                char prev = canon_buf[i - 1u];
+                char next = canon_buf[i + 1u];
+                if ((is_ascii_digit((uint8_t)prev) && (next == 'x' || next == '+' || next == '-' || next == '/')) ||
+                    ((prev == 'x' || prev == '+' || prev == '-' || prev == '/') && is_ascii_digit((uint8_t)next))) {
+                    continue;
+                }
+            }
+            compact[cw++] = canon_buf[i];
+        }
+        compact[cw] = '\0';
+        if (cw != canon_len) {
+            qi_prompt_sig_t csig;
+            qi_prompt_analyze(&g_prompt_tbl, (const uint8_t *)compact, cw, &csig);
+            memset(&hit, 0, sizeof(hit));
+            found = qi_vault_lookup_exact(g_vault, &csig, false, &hit);
+            if (found == 1 && hit.response != NULL && !is_placeholder_response(hit.response)) {
+                size_t rlen = strlen(hit.response);
+                char *copy = (char *)malloc(rlen + 1u);
+                if (copy) {
+                    memcpy(copy, hit.response, rlen + 1u);
+                    *out_resp = copy;
+                    *out_resp_len = rlen;
+                    qi_learn_hit_free(&hit);
+                    return 1;
+                }
+            }
+            if (found == 1) qi_learn_hit_free(&hit);
+
+            /* Swapped commutative pair ("8x7" -> "7x8" or "8+7" -> "7+8") for v0.1.2 records */
+            const char *op_pos = NULL;
+            for (size_t i = 1u; i + 1u < cw; ++i) {
+                if (compact[i] == 'x' || compact[i] == '+') {
+                    if (op_pos != NULL) { op_pos = NULL; break; }
+                    op_pos = &compact[i];
+                } else if (!is_ascii_digit((uint8_t)compact[i])) {
+                    op_pos = NULL;
+                    break;
+                }
+            }
+            if (op_pos != NULL) {
+                size_t lhs_len = (size_t)(op_pos - compact);
+                size_t rhs_len = cw - lhs_len - 1u;
+                char swapped[2048];
+                if (lhs_len > 0 && rhs_len > 0 && cw + 1u < sizeof(swapped)) {
+                    memcpy(swapped, op_pos + 1u, rhs_len);
+                    swapped[rhs_len] = *op_pos;
+                    memcpy(swapped + rhs_len + 1u, compact, lhs_len);
+                    swapped[cw] = '\0';
+                    qi_prompt_sig_t ssig;
+                    qi_prompt_analyze(&g_prompt_tbl, (const uint8_t *)swapped, cw, &ssig);
+                    memset(&hit, 0, sizeof(hit));
+                    found = qi_vault_lookup_exact(g_vault, &ssig, false, &hit);
+                    if (found == 1 && hit.response != NULL && !is_placeholder_response(hit.response)) {
+                        size_t rlen = strlen(hit.response);
+                        char *copy = (char *)malloc(rlen + 1u);
+                        if (copy) {
+                            memcpy(copy, hit.response, rlen + 1u);
+                            *out_resp = copy;
+                            *out_resp_len = rlen;
+                            qi_learn_hit_free(&hit);
+                            return 2;
+                        }
+                    }
+                    if (found == 1) qi_learn_hit_free(&hit);
+                }
+            }
+        }
+    }
+
+    /* 2. Smart bag/word_ops context lookup (disabled for non-commutative '-' and '/' math) */
+    if (!has_non_commutative_math_op(canon_buf, canon_len)) {
+        if (lookup_similar_in_active_segment(&canon_sig, out_resp, out_resp_len) == 1) {
+            return 2;
+        }
     }
 
     return 0;

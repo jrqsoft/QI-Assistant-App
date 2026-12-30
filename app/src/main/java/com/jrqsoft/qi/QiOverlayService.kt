@@ -403,6 +403,22 @@ class QiOverlayService : Service(), QiEngine.Listener {
         pbPanelFlash = view.findViewById(R.id.pb_panel_flash)
         scrollChat = view.findViewById(R.id.scroll_chat)
         chatContainer = view.findViewById(R.id.chat_container)
+        chatContainer?.addOnLayoutChangeListener { _, _, _, _, bottom, _, _, _, oldBottom ->
+            if (bottom != oldBottom) {
+                scrollChat?.post {
+                    scrollChat?.scrollTo(0, bottom)
+                    scrollChat?.fullScroll(View.FOCUS_DOWN)
+                }
+            }
+        }
+        scrollChat?.addOnLayoutChangeListener { _, _, _, _, bottom, _, _, _, oldBottom ->
+            if (bottom != oldBottom) {
+                scrollChat?.post {
+                    chatContainer?.let { c -> scrollChat?.scrollTo(0, c.bottom) }
+                    scrollChat?.fullScroll(View.FOCUS_DOWN)
+                }
+            }
+        }
         quarantineBar = view.findViewById(R.id.quarantine_bar)
         tvQuarantineTitle = view.findViewById(R.id.tv_quarantine_title)
         teachBox = view.findViewById(R.id.teach_box)
