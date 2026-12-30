@@ -228,6 +228,124 @@
                 android:textSize="12sp"
                 android:visibility="gone" />
 
+            <!-- Teto de RAM ajustável para testar Loyal 6GB / Qwen com mais memória -->
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="10dp"
+                android:background="@drawable/bg_input"
+                android:orientation="vertical"
+                android:padding="10dp">
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="🎛️ Teto de RAM do Motor Neural"
+                    android:textColor="@color/qi_cyan"
+                    android:textSize="12.5sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/tv_ram_ceiling_value"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="3dp"
+                    android:text="Auto (1/8 RAM · Anti-LMK)"
+                    android:textColor="@color/qi_text_primary"
+                    android:textSize="13sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/tv_device_ram_info"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="2dp"
+                    android:text="RAM do aparelho: lendo..."
+                    android:textColor="@color/qi_text_secondary"
+                    android:textSize="11sp" />
+
+                <SeekBar
+                    android:id="@+id/sb_ram_ceiling"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:max="13"
+                    android:progress="0"
+                    android:progressTint="@color/qi_cyan"
+                    android:thumbTint="@color/qi_cyan" />
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="4dp"
+                    android:orientation="horizontal">
+
+                    <Button
+                        android:id="@+id/btn_ram_auto"
+                        android:layout_width="0dp"
+                        android:layout_height="30dp"
+                        android:layout_weight="1"
+                        android:background="@drawable/bg_btn_secondary"
+                        android:padding="0dp"
+                        android:text="Auto"
+                        android:textAllCaps="false"
+                        android:textColor="@color/qi_cyan"
+                        android:textSize="11sp" />
+
+                    <Button
+                        android:id="@+id/btn_ram_2g"
+                        android:layout_width="0dp"
+                        android:layout_height="30dp"
+                        android:layout_marginStart="4dp"
+                        android:layout_weight="1"
+                        android:background="@drawable/bg_btn_secondary"
+                        android:padding="0dp"
+                        android:text="2 GB"
+                        android:textAllCaps="false"
+                        android:textColor="@color/qi_text_primary"
+                        android:textSize="11sp" />
+
+                    <Button
+                        android:id="@+id/btn_ram_3g"
+                        android:layout_width="0dp"
+                        android:layout_height="30dp"
+                        android:layout_marginStart="4dp"
+                        android:layout_weight="1"
+                        android:background="@drawable/bg_btn_secondary"
+                        android:padding="0dp"
+                        android:text="3 GB"
+                        android:textAllCaps="false"
+                        android:textColor="@color/qi_text_primary"
+                        android:textSize="11sp" />
+
+                    <Button
+                        android:id="@+id/btn_ram_4g"
+                        android:layout_width="0dp"
+                        android:layout_height="30dp"
+                        android:layout_marginStart="4dp"
+                        android:layout_weight="1"
+                        android:background="@drawable/bg_btn_secondary"
+                        android:padding="0dp"
+                        android:text="4 GB"
+                        android:textAllCaps="false"
+                        android:textColor="@color/qi_text_primary"
+                        android:textSize="11sp" />
+
+                    <Button
+                        android:id="@+id/btn_ram_free"
+                        android:layout_width="0dp"
+                        android:layout_height="30dp"
+                        android:layout_marginStart="4dp"
+                        android:layout_weight="1"
+                        android:background="@drawable/bg_btn_secondary"
+                        android:padding="0dp"
+                        android:text="Livre"
+                        android:textAllCaps="false"
+                        android:textColor="@color/qi_amber"
+                        android:textSize="11sp" />
+                </LinearLayout>
+            </LinearLayout>
+
             <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
@@ -422,6 +540,15 @@
                 android:layout_height="wrap_content"
                 android:layout_marginTop="8dp"
                 android:text="Falar respostas em tempo real (QIAU -> TTS)"
+                android:textColor="@color/qi_text_primary"
+                android:textSize="13sp" />
+
+            <Switch
+                android:id="@+id/switch_flash_bridge"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:text="Ponte Duas Cabeças (enviar memória .tdbl + histórico ao modelo)"
                 android:textColor="@color/qi_text_primary"
                 android:textSize="13sp" />
 

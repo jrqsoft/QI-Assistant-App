@@ -1,7 +1,9 @@
 package com.jrqsoft.qi
 
 import android.Manifest
+import android.app.ActivityManager
 import android.app.AlertDialog
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -15,6 +17,7 @@ import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ProgressBar
+import android.widget.SeekBar
 import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
@@ -25,12 +28,12 @@ import androidx.core.content.FileProvider
 import java.io.File
 
 /**
- * Dashboard principal do QI Assistant App v0.2.4:
+ * Dashboard principal do QI Assistant App v0.2.5:
  *  - Botão flutuante sobre qualquer app
  *  - Barra "Tamanho do QI" em tempo real + Exportar JSON / Backup .tdbl / Importar JSON
- *  - Motor Neural Local: buscar catálogo no GitHub, baixar GGUF, Carregar / Trocar / Descarregar
- *  - Cérebros Certificados (QI-Certification): sincronizar áreas certificadas direto no Flash O(1)
- *  - Modo Infantil / Família protegido por PIN de 4 dígitos
+ *  - Motor Neural Local: catálogo GitHub, download GGUF, Teto de RAM ajustável, Carregar / Trocar / Descarregar
+ *  - Ponte Duas Cabeças: injeta memória do Flash (.tdbl) + histórico recente na Cabeça Pensante
+ *  - Cérebros Certificados (QI-Certification) + Modo Infantil / Família com PIN
  */
 class MainActivity : AppCompatActivity(), QiEngine.Listener, QiModelManager.Listener {
 
@@ -46,13 +49,21 @@ class MainActivity : AppCompatActivity(), QiEngine.Listener, QiModelManager.List
     private lateinit var btnExportTdbl: Button
     private lateinit var btnImportJson: Button
 
-    // Neural model loader / unloader
+    // Neural model loader / unloader + adjustable RAM ceiling
     private lateinit var tvModelRuntimeStatus: TextView
     private lateinit var btnFetchModels: Button
     private lateinit var modelsListContainer: LinearLayout
     private lateinit var tvModelDesc: TextView
     private lateinit var pbModelDownload: ProgressBar
     private lateinit var tvModelDownloadInfo: TextView
+    private lateinit var tvRamCeilingValue: TextView
+    private lateinit var tvDeviceRamInfo: TextView
+    private lateinit var sbRamCeiling: SeekBar
+    private lateinit var btnRamAuto: Button
+    private lateinit var btnRam2g: Button
+    private lateinit var btnRam3g: Button
+    private lateinit var btnRam4g: Button
+    private lateinit var btnRamFree: Button
     private lateinit var btnDownloadOrDeleteModel: Button
     private lateinit var btnLoadUnloadModel: Button
 
@@ -73,6 +84,7 @@ class MainActivity : AppCompatActivity(), QiEngine.Listener, QiModelManager.List
     private lateinit var btnToggleBubble: Button
 
     private lateinit var switchTts: Switch
+    private lateinit var switchFlashBridge: Switch
     private lateinit var switchLoyal: Switch
     private lateinit var switchAutoBoot: Switch
     private lateinit var etLoyalUrl: EditText
@@ -157,6 +169,14 @@ class MainActivity : AppCompatActivity(), QiEngine.Listener, QiModelManager.List
         tvModelDesc = findViewById(R.id.tv_model_desc)
         pbModelDownload = findViewById(R.id.pb_model_download)
         tvModelDownloadInfo = findViewById(R.id.tv_model_download_info)
+        tvRamCeilingValue = findViewById(R.id.tv_ram_ceiling_value)
+        tvDeviceRamInfo = findViewById(R.id.tv_device_ram_info)
+        sbRamCeiling = findViewById(R.id.sb_ram_ceiling)
+        btnRamAuto = findViewById(R.id.btn_ram_auto)
+        btnRam2g = findViewById(R.id.btn_ram_2g)
+        btnRam3g = findViewById(R.id.btn_ram_3g)
+        btnRam4g = findViewById(R.id.btn_ram_4g)
+        btnRamFree = findViewById(R.id.btn_ram_free)
         btnDownloadOrDeleteModel = findViewById(R.id.btn_download_or_delete_model)
         btnLoadUnloadModel = findViewById(R.id.btn_load_unload_model)
 
@@ -174,15 +194,18 @@ class MainActivity : AppCompatActivity(), QiEngine.Listener, QiModelManager.List
         btnToggleBubble = findViewById(R.id.btn_toggle_bubble)
 
         switchTts = findViewById(R.id.switch_tts)
+        switchFlashBridge = findViewById(R.id.switch_flash_bridge)
         switchLoyal = findViewById(R.id.switch_loyal)
         switchAutoBoot = findViewById(R.id.switch_auto_boot)
         etLoyalUrl = findViewById(R.id.et_loyal_url)
         btnSaveLoyalUrl = findViewById(R.id.btn_save_loyal_url)
 
         switchTts.isChecked = QiPrefs.isTtsEnabled(this)
+        switchFlashBridge.isChecked = QiPrefs.isFlashBridgeEnabled(this)
         switchLoyal.isChecked = QiPrefs.isLoyalEnabled(this)
         switchAutoBoot.isChecked = QiPrefs.isAutoStartOnBoot(this)
         etLoyalUrl.setText(QiPrefs.getLoyalUrl(this))
+        sbRamCeiling.progress = ramMbToSeekProgress(QiPrefs.getRamCeilingMb(this))
     }
 
     private fun setupListeners() {
@@ -246,13 +269,36 @@ class MainActivity : AppCompatActivity(), QiEngine.Listener, QiModelManager.List
             }
         }
 
+        sbRamCeiling.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                val mb = seekProgressToRamMb(progress)
+                if (fromUser) {
+                    QiPrefs.setRamCeilingMb(this@MainActivity, mb)
+                }
+                refreshRamCeilingUi()
+                refreshModelControlsUi()
+            }
+
+            override fun onStartTrackingTouch(seekBar: SeekBar?) {}
+            override fun onStopTrackingTouch(seekBar: SeekBar?) {}
+        })
+
+        btnRamAuto.setOnClickListener { applyRamPreset(QiPrefs.RAM_CEILING_AUTO) }
+        btnRam2g.setOnClickListener { applyRamPreset(2048) }
+        btnRam3g.setOnClickListener { applyRamPreset(3072) }
+        btnRam4g.setOnClickListener { applyRamPreset(4096) }
+        btnRamFree.setOnClickListener { applyRamPreset(QiPrefs.RAM_CEILING_UNLIMITED) }
+
         btnLoadUnloadModel.setOnClickListener {
             val spec = selectedModel ?: return@setOnClickListener
             val isRunning = (modelManager.runtimeState == ModelRuntimeState.LOADED ||
                 modelManager.runtimeState == ModelRuntimeState.LOADING)
             val isSameModel = (modelManager.activeModel?.id == spec.id)
+            val ceilingChanged = isRunning && isSameModel &&
+                (modelManager.activeRamCeilingMb != null) &&
+                (modelManager.activeRamCeilingMb != QiPrefs.getRamCeilingMb(this))
 
-            if (isRunning && isSameModel) {
+            if (isRunning && isSameModel && !ceilingChanged) {
                 modelManager.unloadModel()
                 Toast.makeText(this, "Descarregando modelo... voltando 100% ao Flash O(1) QI.", Toast.LENGTH_SHORT).show()
             } else {
@@ -338,6 +384,15 @@ class MainActivity : AppCompatActivity(), QiEngine.Listener, QiModelManager.List
         switchTts.setOnCheckedChangeListener { _, checked ->
             QiPrefs.setTtsEnabled(this, checked)
             if (!checked) engine.stopSpeaking()
+        }
+
+        switchFlashBridge.setOnCheckedChangeListener { _, checked ->
+            QiPrefs.setFlashBridgeEnabled(this, checked)
+            Toast.makeText(
+                this,
+                if (checked) "⚡+🧠 Ponte Duas Cabeças ativada!" else "Ponte desativada (modelo pensa isolado).",
+                Toast.LENGTH_SHORT
+            ).show()
         }
 
         switchLoyal.setOnCheckedChangeListener { _, checked ->
@@ -438,8 +493,61 @@ class MainActivity : AppCompatActivity(), QiEngine.Listener, QiModelManager.List
     private fun refreshAllUi() {
         refreshPermissionsUi()
         refreshBubbleButtonUi()
+        refreshRamCeilingUi()
         refreshModelControlsUi()
         refreshKidsModeUi()
+    }
+
+    private fun seekProgressToRamMb(progress: Int): Int = when {
+        progress <= 0 -> QiPrefs.RAM_CEILING_AUTO
+        progress >= 13 -> QiPrefs.RAM_CEILING_UNLIMITED
+        else -> progress * 512
+    }
+
+    private fun ramMbToSeekProgress(mb: Int): Int = when {
+        mb == QiPrefs.RAM_CEILING_AUTO -> 0
+        mb == QiPrefs.RAM_CEILING_UNLIMITED -> 13
+        else -> (mb / 512).coerceIn(1, 12)
+    }
+
+    private fun applyRamPreset(mb: Int) {
+        QiPrefs.setRamCeilingMb(this, mb)
+        sbRamCeiling.progress = ramMbToSeekProgress(mb)
+        refreshRamCeilingUi()
+        refreshModelControlsUi()
+    }
+
+    private fun refreshRamCeilingUi() {
+        val mb = QiPrefs.getRamCeilingMb(this)
+        tvRamCeilingValue.text = QiPrefs.formatRamCeilingLabel(mb)
+
+        val am = getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+        val mi = ActivityManager.MemoryInfo()
+        if (am != null) {
+            am.getMemoryInfo(mi)
+            val totalGb = mi.totalMem / (1024.0 * 1024.0 * 1024.0)
+            val availGb = mi.availMem / (1024.0 * 1024.0 * 1024.0)
+            val availMb = (mi.availMem / (1024L * 1024L)).toInt()
+            val note = when {
+                mb == QiPrefs.RAM_CEILING_UNLIMITED ->
+                    String.format("RAM: %.1f GB total · %.1f GB livres · ⚠️ Sem eviction (máx. velocidade, risco LMK)", totalGb, availGb)
+                mb > 0 && mb > (availMb * 65) / 100 ->
+                    String.format("RAM: %.1f GB total · %.1f GB livres · ⚠️ Alto para RAM livre atual (anti-LMK protege)", totalGb, availGb)
+                else ->
+                    String.format("RAM do celular: %.1f GB total · %.1f GB livres agora", totalGb, availGb)
+            }
+            tvDeviceRamInfo.text = note
+            tvDeviceRamInfo.setTextColor(
+                ContextCompat.getColor(
+                    this,
+                    if (mb == QiPrefs.RAM_CEILING_UNLIMITED || (mb > 0 && mb > (availMb * 65) / 100)) {
+                        R.color.qi_amber
+                    } else {
+                        R.color.qi_text_secondary
+                    }
+                )
+            )
+        }
     }
 
     private fun refreshModelControlsUi() {
@@ -475,16 +583,19 @@ class MainActivity : AppCompatActivity(), QiEngine.Listener, QiModelManager.List
 
             val isRunning = (state == ModelRuntimeState.LOADED || state == ModelRuntimeState.LOADING)
             val isSameModel = (modelManager.activeModel?.id == spec.id)
+            val ceilingChanged = isRunning && isSameModel &&
+                (modelManager.activeRamCeilingMb != null) &&
+                (modelManager.activeRamCeilingMb != QiPrefs.getRamCeilingMb(this))
 
-            if (isRunning && isSameModel) {
+            if (isRunning && isSameModel && !ceilingChanged) {
                 btnLoadUnloadModel.text = getString(R.string.btn_unload_model)
                 btnLoadUnloadModel.setBackgroundResource(R.drawable.bg_btn_danger)
                 btnLoadUnloadModel.isEnabled = true
             } else {
-                btnLoadUnloadModel.text = if (isRunning) {
-                    getString(R.string.btn_switch_model)
-                } else {
-                    getString(R.string.btn_load_model)
+                btnLoadUnloadModel.text = when {
+                    ceilingChanged -> getString(R.string.btn_reload_model)
+                    isRunning -> getString(R.string.btn_switch_model)
+                    else -> getString(R.string.btn_load_model)
                 }
                 btnLoadUnloadModel.setBackgroundResource(
                     if (downloaded && !QiPrefs.isKidsModeEnabled(this)) R.drawable.bg_btn_emerald

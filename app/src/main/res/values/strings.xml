@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">QI Assistant</string>
-    <string name="app_subtitle">v0.2.4 · Flash-as-RAM · Certificação · Sem nuvem</string>
+    <string name="app_subtitle">v0.2.5 · Duas Cabeças · Teto RAM Ajustável · Sem nuvem</string>
 
     <string name="notif_channel_name">Botão Flutuante QI</string>
     <string name="notif_channel_desc">Mantém o botão flutuante do assistente QI ativo sobre outros aplicativos.</string>
@@ -20,7 +20,7 @@
     <string name="main_flash_fmt">Flash ativo: %1$s / %2$s (&lt; 4 GiB)</string>
     <string name="main_ram_fmt">RAM real: %1$.1f MiB · Teto 1/8 RAM: %2$d MiB (LMK: %3$d)</string>
 
-    <string name="panel_title">QI Assistente v0.2.4</string>
+    <string name="panel_title">QI Assistente v0.2.5</string>
     <string name="panel_qi_size_fmt">%1$d lições · %2$s</string>
     <string name="badge_ready">⚡ Flash O(1) pronto</string>
     <string name="badge_listening">🎙️ Ouvindo você em tempo real...</string>
@@ -49,6 +49,7 @@
     <string name="btn_delete_model">🗑️ Apagar</string>
     <string name="btn_load_model">▶️ Carregar Modelo</string>
     <string name="btn_switch_model">🔄 Trocar Modelo</string>
+    <string name="btn_reload_model">🔄 Aplicar Novo Teto</string>
     <string name="btn_unload_model">⏹️ Descarregar Modelo</string>
     <string name="btn_fetch_certs">🔄 Buscar pacotes certificados</string>
     <string name="btn_kids_enable">🛡️ Ativar Modo Infantil (PIN)</string>

@@ -93,6 +93,10 @@ class QiModelManager private constructor(private val appContext: Context) {
         private set
 
     @Volatile
+    var activeRamCeilingMb: Int? = null
+        private set
+
+    @Volatile
     var statusDetail: String = "Somente Flash O(1) QI (0 MB neural)"
         private set
 
@@ -317,7 +321,13 @@ class QiModelManager private constructor(private val appContext: Context) {
 
         unloadModelInternal(notify = false)
         QiPrefs.setSelectedModelId(appContext, spec.id)
-        updateRuntime(ModelRuntimeState.LOADING, spec, "Carregando ${spec.name} com Flash-as-RAM (1/8 RAM)...")
+        val ceilingMb = QiPrefs.getRamCeilingMb(appContext)
+        val ceilingShort = when {
+            ceilingMb == QiPrefs.RAM_CEILING_UNLIMITED -> "Modo Livre (OS mmap)"
+            ceilingMb > 0 -> "Teto ${ceilingMb} MiB"
+            else -> "Auto 1/8 RAM"
+        }
+        updateRuntime(ModelRuntimeState.LOADING, spec, "Carregando ${spec.name} ($ceilingShort)...")
 
         ioExecutor.execute {
             try {
@@ -355,8 +365,12 @@ class QiModelManager private constructor(private val appContext: Context) {
                 pb.directory(modelsDir())
                 pb.redirectErrorStream(true)
                 val env = pb.environment()
-                env["QI_FLASH_STREAM"] = "1"
-                env["QI_CACHE_BUDGET_MB"] = "auto"
+                if (ceilingMb == QiPrefs.RAM_CEILING_UNLIMITED) {
+                    env["QI_FLASH_STREAM"] = "0"
+                } else {
+                    env["QI_FLASH_STREAM"] = "1"
+                    env["QI_CACHE_BUDGET_MB"] = if (ceilingMb > 0) ceilingMb.toString() else "auto"
+                }
                 env["QI_PIN_TOPDOWN"] = "1"
                 env["TMPDIR"] = appContext.cacheDir.absolutePath
 
@@ -399,12 +413,13 @@ class QiModelManager private constructor(private val appContext: Context) {
                     throw IllegalStateException("Timeout aguardando ${spec.name} iniciar em 127.0.0.1:8080")
                 }
 
+                activeRamCeilingMb = ceilingMb
                 QiPrefs.setLoyalUrl(appContext, LOCAL_SERVER_URL)
                 QiPrefs.setLoyalEnabled(appContext, true)
                 updateRuntime(
                     ModelRuntimeState.LOADED,
                     spec,
-                    "🟢 Carregado: ${spec.name} · QI_FLASH_STREAM=1"
+                    "🟢 Carregado: ${spec.name} · $ceilingShort"
                 )
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to load model", e)
@@ -428,6 +443,7 @@ class QiModelManager private constructor(private val appContext: Context) {
     private fun unloadModelInternal(notify: Boolean) {
         val p = serverProcess
         serverProcess = null
+        activeRamCeilingMb = null
         if (p != null) {
             try {
                 p.destroy()

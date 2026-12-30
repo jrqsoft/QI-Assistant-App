@@ -106,11 +106,16 @@ class QiEngine private constructor(private val appContext: Context) {
 
     private val cancelGenerationFlag = AtomicBoolean(false)
 
+    private data class Turn(val prompt: String, val answer: String)
+    private val recentTurns = ArrayDeque<Turn>()
+    private val maxRecentTurns = 3
+
     // ---- Assinaturas nativas exatas do qi_jni.c ----
     external fun nativeInit(vaultDir: String): Boolean
     external fun nativeAsk(prompt: String): String
     external fun nativeLookupOnly(prompt: String): String
     external fun nativeStage(prompt: String, answer: String): Boolean
+    external fun nativeFindContextHints(prompt: String, maxResults: Int): String
     external fun nativeEmitAudioSentence(sentence: String, flags: Int)
     external fun nativeCommit(): Boolean
     external fun nativeDiscard(): Boolean
@@ -119,6 +124,25 @@ class QiEngine private constructor(private val appContext: Context) {
     external fun nativeGetMemoryStats(): LongArray
     external fun nativeExportVaultJson(outPath: String, area: String, subarea: String, auditor: String): Int
     external fun nativeClose()
+
+    private fun recordTurn(prompt: String, answer: String) {
+        val cleanA = QiSafety.stripCertStampForSpeech(answer).take(260)
+        if (cleanA.isBlank()) return
+        synchronized(recentTurns) {
+            if (recentTurns.size >= maxRecentTurns) {
+                recentTurns.removeFirst()
+            }
+            recentTurns.addLast(Turn(prompt.take(200), cleanA))
+        }
+    }
+
+    private fun snapshotRecentTurns(): List<Turn> = synchronized(recentTurns) {
+        recentTurns.toList()
+    }
+
+    fun clearConversationHistory() {
+        synchronized(recentTurns) { recentTurns.clear() }
+    }
 
     fun addListener(listener: Listener) {
         listeners.add(listener)
@@ -319,6 +343,7 @@ class QiEngine private constructor(private val appContext: Context) {
                             return@execute
                         }
                         val src = if (code == "1") QiAnswerSource.FLASH_HIT else QiAnswerSource.FLASH_CONTEXT_HIT
+                        recordTurn(prompt, body)
                         val st = readStatusSync()
                         mainHandler.post {
                             notifyStatus(st)
@@ -365,9 +390,21 @@ class QiEngine private constructor(private val appContext: Context) {
                         QiPrefs.getLoyalUrl(appContext)
                     }
                     cancelGenerationFlag.set(false)
-                    mainHandler.post { onStreamDelta("🧠 Gerando no modelo local...") }
+
+                    val useBridge = QiPrefs.isFlashBridgeEnabled(appContext)
+                    val flashHints = if (useBridge) {
+                        sanitizeFlashHints(nativeFindContextHints(prompt, 3))
+                    } else ""
+                    val history = if (useBridge) snapshotRecentTurns() else emptyList()
+
+                    val thinkingLabel = if (flashHints.isNotEmpty()) {
+                        "🧠 + ⚡ Consultando modelo com memória do Flash..."
+                    } else {
+                        "🧠 Gerando no modelo local..."
+                    }
+                    mainHandler.post { onStreamDelta(thinkingLabel) }
                     val t0 = System.nanoTime()
-                    val streamed = tryStreamLoyal6Gb(loyalUrl, prompt, onStreamDelta)
+                    val streamed = tryStreamLoyal6Gb(loyalUrl, prompt, flashHints, history, onStreamDelta)
                     if (cancelGenerationFlag.get()) {
                         val partial = streamed?.trim().orEmpty()
                         val msg = if (partial.isNotEmpty()) "$partial\n\n(Geração interrompida)" else "(Geração interrompida pelo usuário)"
@@ -396,6 +433,7 @@ class QiEngine private constructor(private val appContext: Context) {
                         }
                         if (safeAnswer == streamed) {
                             nativeStage(prompt, safeAnswer)
+                            recordTurn(prompt, safeAnswer)
                         }
                         val st = readStatusSync()
                         mainHandler.post {
@@ -421,6 +459,7 @@ class QiEngine private constructor(private val appContext: Context) {
                 val sep = raw.indexOf('|')
                 val state = if (sep > 0) raw.substring(0, sep) else "3"
                 val answer = if (sep >= 0) raw.substring(sep + 1) else raw
+                if (state == "1") recordTurn(prompt, answer)
                 val st = readStatusSync()
                 mainHandler.post {
                     notifyStatus(st)
@@ -438,9 +477,26 @@ class QiEngine private constructor(private val appContext: Context) {
         }
     }
 
+    private fun sanitizeFlashHints(rawHints: String): String {
+        if (rawHints.isBlank()) return ""
+        return rawHints
+            .split("\n---\n")
+            .mapNotNull { entry ->
+                val cleaned = entry.lines()
+                    .filterNot { it.trim().startsWith("🏅") }
+                    .joinToString("\n")
+                    .trim()
+                cleaned.takeIf { it.isNotEmpty() }
+            }
+            .joinToString("\n---\n")
+            .take(1000)
+    }
+
     private fun tryStreamLoyal6Gb(
         baseUrl: String,
         prompt: String,
+        flashHints: String,
+        history: List<Turn>,
         onStreamDelta: (String) -> Unit
     ): String? {
         var conn: HttpURLConnection? = null
@@ -456,6 +512,19 @@ class QiEngine private constructor(private val appContext: Context) {
             }
             activeConnection = conn
 
+            val systemText = buildString {
+                append(
+                    "Você é o QI (Queiroz Intelligence), assistente de voz local no Android. " +
+                        "Responda em português de forma clara e bem curta (no máximo 3 frases diretas), " +
+                        "em texto simples sem tabelas, sem Markdown e sem símbolos como #, *, | ou `. " +
+                        "Seja sempre educado e seguro para toda a família."
+                )
+                if (flashHints.isNotEmpty()) {
+                    append("\n\nMemória permanente confirmada do usuário (use estes fatos se forem relevantes para a pergunta):\n")
+                    append(flashHints)
+                }
+            }
+
             val payload = JSONObject().apply {
                 put("model", "loyal")
                 put("stream", true)
@@ -468,11 +537,18 @@ class QiEngine private constructor(private val appContext: Context) {
                 put("messages", JSONArray().apply {
                     put(JSONObject().apply {
                         put("role", "system")
-                        put(
-                            "content",
-                            "Você é o QI (Queiroz Intelligence), assistente de voz local no Android. Responda em português de forma clara e bem curta (no máximo 3 frases diretas), em texto simples sem tabelas, sem Markdown e sem símbolos como #, *, | ou `. Seja sempre educado e seguro para toda a família."
-                        )
+                        put("content", systemText)
                     })
+                    for (turn in history) {
+                        put(JSONObject().apply {
+                            put("role", "user")
+                            put("content", turn.prompt)
+                        })
+                        put(JSONObject().apply {
+                            put("role", "assistant")
+                            put("content", turn.answer)
+                        })
+                    }
                     put(JSONObject().apply {
                         put("role", "user")
                         put("content", prompt)

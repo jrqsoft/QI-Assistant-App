@@ -13,6 +13,12 @@ object QiPrefs {
     private const val KEY_KIDS_MODE = "kids_mode_enabled"
     private const val KEY_KIDS_PIN_HASH = "kids_pin_hash"
     private const val KEY_SELECTED_MODEL_ID = "selected_model_id"
+    private const val KEY_RAM_CEILING_MB = "ram_ceiling_mb"
+    private const val KEY_FLASH_BRIDGE_ENABLED = "flash_bridge_enabled"
+
+    /** 0 = Auto (1/8 RAM, anti-LMK); -1 = Livre (OS mmap sem eviction); >0 = teto manual em MiB */
+    const val RAM_CEILING_AUTO = 0
+    const val RAM_CEILING_UNLIMITED = -1
 
     private fun prefs(context: Context): SharedPreferences =
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -79,5 +85,27 @@ object QiPrefs {
 
     fun setSelectedModelId(context: Context, modelId: String) {
         prefs(context).edit().putString(KEY_SELECTED_MODEL_ID, modelId).apply()
+    }
+
+    fun getRamCeilingMb(context: Context): Int =
+        prefs(context).getInt(KEY_RAM_CEILING_MB, RAM_CEILING_AUTO)
+
+    fun setRamCeilingMb(context: Context, mb: Int) {
+        prefs(context).edit().putInt(KEY_RAM_CEILING_MB, mb).apply()
+    }
+
+    fun formatRamCeilingLabel(mb: Int): String = when {
+        mb == RAM_CEILING_AUTO -> "Auto (1/8 RAM · Anti-LMK)"
+        mb == RAM_CEILING_UNLIMITED -> "Livre (OS mmap · Sem teto)"
+        mb >= 1024 && mb % 1024 == 0 -> "${mb / 1024} GB (${mb} MiB · Anti-LMK)"
+        mb >= 1024 -> String.format("%.1f GB (%d MiB · Anti-LMK)", mb / 1024.0, mb)
+        else -> "$mb MiB · Anti-LMK"
+    }
+
+    fun isFlashBridgeEnabled(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_FLASH_BRIDGE_ENABLED, true)
+
+    fun setFlashBridgeEnabled(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean(KEY_FLASH_BRIDGE_ENABLED, enabled).apply()
     }
 }

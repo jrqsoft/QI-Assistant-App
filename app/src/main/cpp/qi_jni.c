@@ -706,6 +706,218 @@ Java_com_jrqsoft_qi_QiEngine_nativeStage(JNIEnv *env, jobject thiz, jstring prom
     return (rc == 0) ? JNI_TRUE : JNI_FALSE;
 }
 
+typedef struct {
+    uint64_t seq_op64;
+    uint32_t score;
+    uint64_t prompt_off;
+    uint32_t prompt_len;
+    uint64_t resp_off;
+    uint32_t resp_len;
+} qi_hint_cand_t;
+
+static size_t trim_utf8_len(const char *s, size_t len) {
+    if (len == 0) return 0;
+    size_t n = len;
+    while (n > 0 && (((unsigned char)s[n - 1u]) & 0xC0u) == 0x80u) {
+        n--;
+    }
+    if (n == 0) return 0;
+    unsigned char lead = (unsigned char)s[n - 1u];
+    size_t expected = 1u;
+    if ((lead & 0x80u) == 0u) expected = 1u;
+    else if ((lead & 0xE0u) == 0xC0u) expected = 2u;
+    else if ((lead & 0xF0u) == 0xE0u) expected = 3u;
+    else if ((lead & 0xF8u) == 0xF0u) expected = 4u;
+    else return n - 1u;
+    return ((len - (n - 1u)) < expected) ? (n - 1u) : len;
+}
+
+/*
+ * Ponte Flash -> Cabeça Pensante (RAG instantâneo em C11):
+ * Busca até maxResults (1..5) lições CERTA relacionadas no segmento ativo .tdbl
+ * usando sobreposição de word_ops[] (já sem stopwords), deduplicando por seq_op64
+ * (mantendo sempre a versão mais recente ensinada) para injetar como contexto no Qwen/Loyal.
+ */
+JNIEXPORT jstring JNICALL
+Java_com_jrqsoft_qi_QiEngine_nativeFindContextHints(JNIEnv *env,
+                                                    jobject thiz,
+                                                    jstring prompt,
+                                                    jint maxResults) {
+    (void)thiz;
+    const char *q = (*env)->GetStringUTFChars(env, prompt, NULL);
+    if (!q) return new_jstring_utf8(env, "", 0);
+
+    int limit_k = (int)maxResults;
+    if (limit_k < 1) limit_k = 1;
+    if (limit_k > 5) limit_k = 5;
+
+    char canon_buf[2048];
+    size_t canon_len = qi_canonicalize_prompt(q, strlen(q), canon_buf, sizeof(canon_buf));
+    (*env)->ReleaseStringUTFChars(env, prompt, q);
+
+    if (canon_len == 0) return new_jstring_utf8(env, "", 0);
+
+    qi_prompt_sig_t qsig;
+    qi_prompt_analyze(&g_prompt_tbl, (const uint8_t *)canon_buf, canon_len, &qsig);
+    if (qsig.word_op_count == 0) return new_jstring_utf8(env, "", 0);
+
+    pthread_mutex_lock(&g_vault_lock);
+    if (!g_vault || g_vault_dir[0] == '\0') {
+        pthread_mutex_unlock(&g_vault_lock);
+        return new_jstring_utf8(env, "", 0);
+    }
+
+    qi_vault_status_t st;
+    qi_vault_get_status(g_vault, &st);
+    if (st.segment_count == 0 || st.active_seg_name[0] == '\0' || st.committed_records > 20000u) {
+        pthread_mutex_unlock(&g_vault_lock);
+        return new_jstring_utf8(env, "", 0);
+    }
+
+    char seg_path[640];
+    snprintf(seg_path, sizeof(seg_path), "%s/%s", g_vault_dir, st.active_seg_name);
+    int fd = open(seg_path, O_RDONLY);
+    if (fd < 0) {
+        pthread_mutex_unlock(&g_vault_lock);
+        return new_jstring_utf8(env, "", 0);
+    }
+
+    qi_learn_file_hdr_t fhdr;
+    if (pread(fd, &fhdr, sizeof(fhdr), 0) != (ssize_t)sizeof(fhdr) ||
+        memcmp(fhdr.magic, QI_LEARN_MAGIC, 8) != 0) {
+        close(fd);
+        pthread_mutex_unlock(&g_vault_lock);
+        return new_jstring_utf8(env, "", 0);
+    }
+
+    qi_hint_cand_t top[5];
+    int top_n = 0;
+    memset(top, 0, sizeof(top));
+
+    uint64_t off = sizeof(fhdr);
+    uint64_t file_limit = st.active_seg_bytes;
+    while (off + sizeof(qi_learn_rec_hdr_t) <= file_limit) {
+        qi_learn_rec_hdr_t rh;
+        if (pread(fd, &rh, sizeof(rh), (off_t)off) != (ssize_t)sizeof(rh)) break;
+        if (rh.word_op_count > QI_MAX_INDEX_WORDS) break;
+
+        uint64_t wbytes = (uint64_t)rh.word_op_count * sizeof(uint64_t);
+        uint64_t rec_sz = sizeof(rh) + wbytes + rh.prompt_len + rh.response_len + rh.correction_len;
+        if (off + rec_sz > file_limit) break;
+
+        if (rh.verdict == QI_VERDICT_CERTA && rh.confidence > 0 &&
+            rh.prompt_len > 0 && rh.response_len > 0 && rh.word_op_count > 0) {
+            uint64_t rec_ops[QI_MAX_INDEX_WORDS];
+            if (pread(fd, rec_ops, (size_t)wbytes, (off_t)(off + sizeof(rh))) == (ssize_t)wbytes) {
+                qi_prompt_sig_t rsig;
+                memset(&rsig, 0, sizeof(rsig));
+                rsig.word_op_count = rh.word_op_count;
+                memcpy(rsig.word_ops, rec_ops, (size_t)wbytes);
+
+                uint32_t overlap = qi_prompt_word_overlap(&qsig, &rsig);
+                if (overlap > 0) {
+                    uint32_t q_cov = (overlap * 100u) / qsig.word_op_count;
+                    uint32_t r_cov = (overlap * 100u) / rsig.word_op_count;
+                    if (overlap >= 2u || q_cov >= 25u || r_cov >= 25u) {
+                        uint32_t score = overlap * 300u + q_cov + r_cov;
+                        if (rh.bag_op64 == qsig.bag_op64 && qsig.bag_op64 != 0) {
+                            score += 1000u;
+                        }
+
+                        uint64_t p_off = off + sizeof(rh) + wbytes;
+                        uint64_t r_off = p_off + rh.prompt_len;
+                        char probe[64];
+                        size_t probe_len = rh.response_len < (sizeof(probe) - 1u)
+                            ? rh.response_len : (sizeof(probe) - 1u);
+                        if (pread(fd, probe, probe_len, (off_t)r_off) == (ssize_t)probe_len) {
+                            probe[probe_len] = '\0';
+                            if (!is_placeholder_response(probe)) {
+                                qi_hint_cand_t cand;
+                                cand.seq_op64 = rh.seq_op64;
+                                cand.score = score;
+                                cand.prompt_off = p_off;
+                                cand.prompt_len = rh.prompt_len;
+                                cand.resp_off = r_off;
+                                cand.resp_len = rh.response_len;
+
+                                /* Deduplicate by seq_op64 (newer lesson replaces older) */
+                                int existing_idx = -1;
+                                for (int i = 0; i < top_n; ++i) {
+                                    if (top[i].seq_op64 == cand.seq_op64) {
+                                        existing_idx = i;
+                                        break;
+                                    }
+                                }
+                                if (existing_idx >= 0) {
+                                    top[existing_idx] = cand;
+                                } else if (top_n < limit_k) {
+                                    top[top_n++] = cand;
+                                } else {
+                                    int min_idx = 0;
+                                    for (int i = 1; i < top_n; ++i) {
+                                        if (top[i].score < top[min_idx].score) min_idx = i;
+                                    }
+                                    if (cand.score >= top[min_idx].score) {
+                                        top[min_idx] = cand;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        off += rec_sz;
+    }
+
+    /* Sort descending by score */
+    for (int i = 0; i < top_n; ++i) {
+        for (int j = i + 1; j < top_n; ++j) {
+            if (top[j].score > top[i].score) {
+                qi_hint_cand_t tmp = top[i];
+                top[i] = top[j];
+                top[j] = tmp;
+            }
+        }
+    }
+
+    char out_buf[2048];
+    size_t out_w = 0;
+    out_buf[0] = '\0';
+
+    for (int i = 0; i < top_n && out_w + 64u < sizeof(out_buf); ++i) {
+        char pbuf[256];
+        char rbuf[320];
+        size_t plen = top[i].prompt_len < (sizeof(pbuf) - 1u) ? top[i].prompt_len : (sizeof(pbuf) - 1u);
+        size_t rlen = top[i].resp_len < (sizeof(rbuf) - 1u) ? top[i].resp_len : (sizeof(rbuf) - 1u);
+        if (pread(fd, pbuf, plen, (off_t)top[i].prompt_off) != (ssize_t)plen) continue;
+        if (pread(fd, rbuf, rlen, (off_t)top[i].resp_off) != (ssize_t)rlen) continue;
+        if (plen == sizeof(pbuf) - 1u) plen = trim_utf8_len(pbuf, plen);
+        if (rlen == sizeof(rbuf) - 1u) rlen = trim_utf8_len(rbuf, rlen);
+        pbuf[plen] = '\0';
+        rbuf[rlen] = '\0';
+
+        int written = snprintf(
+            out_buf + out_w,
+            sizeof(out_buf) - out_w,
+            "%sP: %s\nR: %s",
+            (out_w > 0) ? "\n---\n" : "",
+            pbuf,
+            rbuf
+        );
+        if (written > 0 && (size_t)written < sizeof(out_buf) - out_w) {
+            out_w += (size_t)written;
+        } else {
+            break;
+        }
+    }
+
+    close(fd);
+    pthread_mutex_unlock(&g_vault_lock);
+
+    return new_jstring_utf8(env, out_buf, out_w);
+}
+
 /* Envia uma frase em streaming (ex.: Loyal 6GB) direto pelo hook QIAU */
 JNIEXPORT void JNICALL
 Java_com_jrqsoft_qi_QiEngine_nativeEmitAudioSentence(JNIEnv *env, jobject thiz, jstring sentence, jint flags) {
