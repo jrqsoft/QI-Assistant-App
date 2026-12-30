@@ -541,6 +541,11 @@ class QiOverlayService : Service(), QiEngine.Listener {
         panelParams = params
     }
 
+    private data class ChatBubbleViews(
+        val badge: TextView?,
+        val body: TextView
+    )
+
     private fun refreshPanelLayout() {
         panelView?.let { v ->
             v.requestLayout()
@@ -554,7 +559,7 @@ class QiOverlayService : Service(), QiEngine.Listener {
             quarantineBar?.visibility = View.GONE
         }
         scrollChat?.layoutParams = scrollChat?.layoutParams?.apply {
-            height = dp(if (visible) 88 else 165)
+            height = dp(if (visible) 80 else 135)
         }
         refreshPanelLayout()
         scrollChatToBottom()
@@ -564,7 +569,7 @@ class QiOverlayService : Service(), QiEngine.Listener {
         quarantineBar?.visibility = View.GONE
         teachBox?.visibility = View.GONE
         scrollChat?.layoutParams = scrollChat?.layoutParams?.apply {
-            height = dp(165)
+            height = dp(135)
         }
         refreshPanelLayout()
     }
@@ -572,7 +577,7 @@ class QiOverlayService : Service(), QiEngine.Listener {
     private fun showActionBarForResponse(source: QiAnswerSource) {
         teachBox?.visibility = View.GONE
         scrollChat?.layoutParams = scrollChat?.layoutParams?.apply {
-            height = dp(165)
+            height = dp(135)
         }
         when (source) {
             QiAnswerSource.LOYAL_STREAM -> {
@@ -604,36 +609,49 @@ class QiOverlayService : Service(), QiEngine.Listener {
         appendBubble(isUser = true, text = prompt, badge = null)
 
         val placeholder = appendBubble(isUser = false, text = "Consultando Flash O(1)...", badge = "⏳ QI")
-        activeStreamTextView = placeholder
+        activeStreamTextView = placeholder.body
 
         engine.askRealtime(
             rawPrompt = prompt,
             onStreamDelta = { partial ->
                 if (currentSeq != askSeq) return@askRealtime
+                placeholder.badge?.text = "🧠 LOYAL 6GB"
                 activeStreamTextView?.text = partial
                 tvPanelLatency?.text = getString(R.string.badge_loyal_streaming)
                 scrollChatToBottom()
             },
             onComplete = { resp ->
                 if (currentSeq != askSeq) return@askRealtime
-                placeholder.text = resp.answer
-                if (activeStreamTextView === placeholder) {
+                placeholder.body.text = resp.answer
+                if (activeStreamTextView === placeholder.body) {
                     activeStreamTextView = null
                 }
 
                 when (resp.source) {
                     QiAnswerSource.FLASH_HIT -> {
-                        tvPanelLatency?.text = getString(R.string.badge_flash_hit, resp.latencyUs)
+                        val badgeText = getString(R.string.badge_flash_hit, resp.latencyUs)
+                        tvPanelLatency?.text = badgeText
+                        placeholder.badge?.text = badgeText
+                        placeholder.badge?.setTextColor(ContextCompat.getColor(this, R.color.qi_emerald))
                     }
                     QiAnswerSource.FLASH_CONTEXT_HIT -> {
-                        tvPanelLatency?.text = getString(R.string.badge_flash_ctx, resp.latencyUs)
+                        val badgeText = getString(R.string.badge_flash_ctx, resp.latencyUs)
+                        tvPanelLatency?.text = badgeText
+                        placeholder.badge?.text = badgeText
+                        placeholder.badge?.setTextColor(ContextCompat.getColor(this, R.color.qi_cyan))
                     }
                     QiAnswerSource.LOYAL_STREAM -> {
                         val ms = (resp.latencyUs / 1000L).coerceAtLeast(1L)
-                        tvPanelLatency?.text = getString(R.string.badge_loyal_done, ms)
+                        val badgeText = getString(R.string.badge_loyal_done, ms)
+                        tvPanelLatency?.text = badgeText
+                        placeholder.badge?.text = badgeText
+                        placeholder.badge?.setTextColor(ContextCompat.getColor(this, R.color.qi_cyan))
                     }
                     QiAnswerSource.QUARANTINE_MISS -> {
-                        tvPanelLatency?.text = getString(R.string.badge_quarantine)
+                        val badgeText = getString(R.string.badge_quarantine)
+                        tvPanelLatency?.text = badgeText
+                        placeholder.badge?.text = badgeText
+                        placeholder.badge?.setTextColor(ContextCompat.getColor(this, R.color.qi_amber))
                     }
                 }
                 showActionBarForResponse(resp.source)
@@ -642,8 +660,8 @@ class QiOverlayService : Service(), QiEngine.Listener {
         )
     }
 
-    private fun appendBubble(isUser: Boolean, text: String, badge: String?): TextView {
-        val container = chatContainer ?: return TextView(this)
+    private fun appendBubble(isUser: Boolean, text: String, badge: String?): ChatBubbleViews {
+        val container = chatContainer ?: return ChatBubbleViews(null, TextView(this))
         val wrapper = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             val lp = LinearLayout.LayoutParams(
@@ -661,8 +679,9 @@ class QiOverlayService : Service(), QiEngine.Listener {
             )
         }
 
+        var tvBadge: TextView? = null
         if (!badge.isNullOrEmpty()) {
-            val tvBadge = TextView(this).apply {
+            tvBadge = TextView(this).apply {
                 this.text = badge
                 textSize = 10f
                 setTextColor(ContextCompat.getColor(this@QiOverlayService, R.color.qi_cyan))
@@ -679,7 +698,7 @@ class QiOverlayService : Service(), QiEngine.Listener {
         wrapper.addView(tvBody)
         container.addView(wrapper)
         scrollChatToBottom()
-        return tvBody
+        return ChatBubbleViews(tvBadge, tvBody)
     }
 
     private fun appendSystemBadge(text: String) {
@@ -696,9 +715,16 @@ class QiOverlayService : Service(), QiEngine.Listener {
     }
 
     private fun scrollChatToBottom() {
-        scrollChat?.post {
-            scrollChat?.fullScroll(View.FOCUS_DOWN)
+        val sc = scrollChat ?: return
+        val doScroll = Runnable {
+            val child = chatContainer
+            if (child != null) {
+                sc.scrollTo(0, child.bottom)
+            }
+            sc.fullScroll(View.FOCUS_DOWN)
         }
+        sc.post(doScroll)
+        sc.postDelayed(doScroll, 80L)
     }
 
     private fun toggleVoiceListening() {

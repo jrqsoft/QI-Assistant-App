@@ -12,8 +12,8 @@ android {
         applicationId = "com.jrqsoft.qi"
         minSdk = 26
         targetSdk = 35
-        versionCode = 2
-        versionName = "0.1.1-qi-overlay"
+        versionCode = 3
+        versionName = "0.1.2-qi-overlay"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "x86_64")
@@ -26,8 +26,21 @@ android {
         }
     }
 
+    signingConfigs {
+        create("community") {
+            storeFile = rootProject.file("signing/qi-community.jks")
+            storePassword = "qiandroid"
+            keyAlias = "qi_community"
+            keyPassword = "qiandroid"
+        }
+    }
+
     buildTypes {
+        debug {
+            signingConfig = signingConfigs.getByName("community")
+        }
         release {
+            signingConfig = signingConfigs.getByName("community")
             isMinifyEnabled = false
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),

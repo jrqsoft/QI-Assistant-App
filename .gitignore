@@ -10,4 +10,5 @@ app/.cxx/
 *.aab
 *.keystore
 *.jks
+!signing/qi-community.jks
 .DS_Store
