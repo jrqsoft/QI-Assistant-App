@@ -1,2 +1,3 @@
 d64022d577d225102f68a3f184b60f18d968a2b89b440b8f87de434e9bed25df  QI-Assistant-Android-v0.1.2.apk
 e69086ec4e5899370490971f809ffb8e0ab91c358700cc7a6017d96d2b6092a3  QI-Assistant-Android-v0.1.3.apk
+0e6784964a4e31b9d5aacbab4a761d4ac823a00279f5a1547701aa094c08c4d5  QI-Assistant-Android-v0.2.0.apk
