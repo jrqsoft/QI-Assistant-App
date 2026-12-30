@@ -81,7 +81,7 @@ object QiPrefs {
     }
 
     fun getSelectedModelId(context: Context): String =
-        prefs(context).getString(KEY_SELECTED_MODEL_ID, "loyal-6gb") ?: "loyal-6gb"
+        prefs(context).getString(KEY_SELECTED_MODEL_ID, "qwen2.5-1.5b") ?: "qwen2.5-1.5b"
 
     fun setSelectedModelId(context: Context, modelId: String) {
         prefs(context).edit().putString(KEY_SELECTED_MODEL_ID, modelId).apply()

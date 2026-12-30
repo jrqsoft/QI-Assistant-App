@@ -1,35 +1,23 @@
 {
-  "version": 1,
+  "version": 2,
   "updated_at": "2026-12-30",
   "models": [
     {
-      "id": "loyal-6gb",
-      "name": "Loyal 6GB (27B Ternário TQ1_0)",
-      "description": "Modelo padrão do QI com Flash-as-RAM (QI_FLASH_STREAM=1) e teto adaptativo 1/8 RAM. Ideal para celulares 6 GB+ RAM.",
-      "filename": "loyal-6gb.gguf",
-      "url": "https://huggingface.co/LoyalAI/loyal-6gb/resolve/main/loyal-6gb.gguf",
-      "size_bytes": 6163839520,
-      "min_ram_gb": 6,
-      "ctx_size": 4096,
-      "is_loyal": true,
-      "recommended": true
-    },
-    {
       "id": "qwen2.5-1.5b",
-      "name": "Qwen 2.5 1.5B Instruct (PT-BR Rápido)",
-      "description": "Modelo compacto em português (1,04 GiB). Roda muito rápido em celulares de 4 GB+ RAM.",
+      "name": "Qwen 2.5 1.5B Instruct (Recomendado · Liso PT-BR)",
+      "description": "Modelo padrão recomendado do QI no celular (1,04 GiB). Roda liso em tempo real em celulares de 4 GB+ RAM com aceleração ARM64 dotprod.",
       "filename": "qwen2.5-1.5b-instruct-q4_k_m.gguf",
       "url": "https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/main/qwen2.5-1.5b-instruct-q4_k_m.gguf",
       "size_bytes": 1117320736,
       "min_ram_gb": 4,
       "ctx_size": 2048,
       "is_loyal": false,
-      "recommended": false
+      "recommended": true
     },
     {
       "id": "qwen2.5-0.5b",
-      "name": "Qwen 2.5 0.5B Ultra-Leve (Teste Rápido)",
-      "description": "Super leve (469 MiB) para baixar em segundos e testar a Camada 2 local no celular.",
+      "name": "Qwen 2.5 0.5B Ultra-Leve (Celulares 3 GB RAM)",
+      "description": "Super leve (469 MiB) para baixar em segundos e rodar em tempo real até em celulares mais simples.",
       "filename": "qwen2.5-0.5b-instruct-q4_k_m.gguf",
       "url": "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_k_m.gguf",
       "size_bytes": 491400032,

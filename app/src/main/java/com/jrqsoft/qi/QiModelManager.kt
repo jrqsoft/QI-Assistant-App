@@ -494,33 +494,21 @@ class QiModelManager private constructor(private val appContext: Context) {
 
     private fun defaultFallbackCatalog(): List<QiModelSpec> = listOf(
         QiModelSpec(
-            id = "loyal-6gb",
-            name = "Loyal 6GB (27B Ternário TQ1_0)",
-            description = "Modelo padrão do QI com Flash-as-RAM (QI_FLASH_STREAM=1) e teto adaptativo 1/8 RAM.",
-            filename = "loyal-6gb.gguf",
-            url = "https://huggingface.co/LoyalAI/loyal-6gb/resolve/main/loyal-6gb.gguf",
-            sizeBytes = 6163839520L,
-            minRamGb = 6,
-            ctxSize = 4096,
-            isLoyal = true,
-            recommended = true
-        ),
-        QiModelSpec(
             id = "qwen2.5-1.5b",
-            name = "Qwen 2.5 1.5B Instruct (PT-BR Rápido)",
-            description = "Modelo compacto em português (1,04 GiB) para celulares 4 GB+ RAM.",
+            name = "Qwen 2.5 1.5B Instruct (Recomendado · Liso PT-BR)",
+            description = "Modelo padrão recomendado do QI no celular (1,04 GiB). Roda liso em tempo real em celulares de 4 GB+ RAM.",
             filename = "qwen2.5-1.5b-instruct-q4_k_m.gguf",
             url = "https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/main/qwen2.5-1.5b-instruct-q4_k_m.gguf",
             sizeBytes = 1117320736L,
             minRamGb = 4,
             ctxSize = 2048,
             isLoyal = false,
-            recommended = false
+            recommended = true
         ),
         QiModelSpec(
             id = "qwen2.5-0.5b",
-            name = "Qwen 2.5 0.5B Ultra-Leve (Teste Rápido)",
-            description = "Super leve (469 MiB) para baixar em segundos e testar a Camada 2 local.",
+            name = "Qwen 2.5 0.5B Ultra-Leve (Celulares 3 GB RAM)",
+            description = "Super leve (469 MiB) para baixar em segundos e rodar em tempo real até em celulares mais simples.",
             filename = "qwen2.5-0.5b-instruct-q4_k_m.gguf",
             url = "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_k_m.gguf",
             sizeBytes = 491400032L,
