@@ -144,6 +144,129 @@ object QiCertSync {
         }
     }
 
+    /** Importa um arquivo JSON local (exportado pelo QI ou QI-Certification) para o Cofre Flash O(1). */
+    fun importLocalJsonIntoFlash(
+        context: Context,
+        jsonText: String,
+        onDone: (Int, String?) -> Unit
+    ) {
+        val engine = QiEngine.getInstance(context)
+        engine.ensureInitialized {
+            executor.execute {
+                try {
+                    val root = JSONObject(jsonText)
+                    val records = root.optJSONArray("records")
+                        ?: throw IllegalStateException("JSON sem campo 'records'")
+                    val defaultArea = root.optString("area", "Comunidade")
+                    val defaultSub = root.optString("subarea", "Importado")
+
+                    var imported = 0
+                    for (i in 0 until records.length()) {
+                        val rec = records.getJSONObject(i)
+                        val estado = rec.optString("estado", "certified")
+                        if (!estado.equals("certified", ignoreCase = true)) continue
+
+                        val pergunta = rec.optString("pergunta", "").trim()
+                        val resposta = rec.optString("resposta", "").trim()
+                        if (pergunta.isEmpty() || resposta.isEmpty()) continue
+
+                        val area = rec.optString("area", defaultArea).trim()
+                        val subarea = rec.optString("subarea", defaultSub).trim()
+                        val auditor = rec.optString("verified_auditor", rec.optString("auditor_declarado", "")).trim()
+                        val commit = rec.optString("commit_sha", "").trim().take(7)
+
+                        val fullAnswer = if (resposta.contains("🏅") || auditor.isEmpty()) {
+                            resposta
+                        } else {
+                            buildString {
+                                append(resposta)
+                                append(QiSafety.CERT_MARKER)
+                                append("Certificado · ")
+                                append(area)
+                                if (subarea.isNotEmpty()) append(" / ").append(subarea)
+                                append(" · ")
+                                append(if (auditor.startsWith("@")) auditor else "@$auditor")
+                                if (commit.isNotEmpty()) append(" · #").append(commit)
+                            }
+                        }
+                        if (engine.nativeTeachAndCommit(pergunta, fullAnswer)) {
+                            imported++
+                        }
+                    }
+                    engine.refreshStatus()
+                    mainHandler.post { onDone(imported, null) }
+                } catch (e: Exception) {
+                    mainHandler.post { onDone(0, e.message ?: "Erro ao ler JSON") }
+                }
+            }
+        }
+    }
+
+    /** Exporta todas as lições do Cofre Flash para JSON compatível com QI-Certification. */
+    fun exportVaultJsonFile(
+        context: Context,
+        area: String,
+        subarea: String,
+        auditor: String,
+        onDone: (java.io.File?, Int, String?) -> Unit
+    ) {
+        val engine = QiEngine.getInstance(context)
+        engine.ensureInitialized {
+            executor.execute {
+                try {
+                    val dir = java.io.File(context.cacheDir, "exports").apply { mkdirs() }
+                    val ts = java.text.SimpleDateFormat("yyyyMMdd-HHmm", java.util.Locale.US)
+                        .format(java.util.Date())
+                    val outFile = java.io.File(dir, "qi-brain-$ts.json")
+                    val count = engine.nativeExportVaultJson(outFile.absolutePath, area, subarea, auditor)
+                    if (count < 0) {
+                        throw IllegalStateException("Erro C11 ao exportar cofre (code=$count)")
+                    }
+                    mainHandler.post { onDone(outFile, count, null) }
+                } catch (e: Exception) {
+                    mainHandler.post { onDone(null, 0, e.message ?: "Erro na exportação") }
+                }
+            }
+        }
+    }
+
+    /** Compacta o Cofre Flash binário real (*.tdbl + qi_master.idx + qi_manifest.bin) em ZIP para backup. */
+    fun exportVaultBinaryZip(
+        context: Context,
+        onDone: (java.io.File?, Int, String?) -> Unit
+    ) {
+        executor.execute {
+            try {
+                val vaultDir = java.io.File(context.filesDir, "qi_vault")
+                val files = vaultDir.listFiles()?.filter { it.isFile && !it.name.startsWith(".") }.orEmpty()
+                if (files.isEmpty()) {
+                    throw IllegalStateException("Cofre Flash vazio.")
+                }
+                val outDir = java.io.File(context.cacheDir, "exports").apply { mkdirs() }
+                val ts = java.text.SimpleDateFormat("yyyyMMdd-HHmm", java.util.Locale.US)
+                    .format(java.util.Date())
+                val zipFile = java.io.File(outDir, "qi-vault-tdbl-$ts.zip")
+                java.util.zip.ZipOutputStream(java.io.FileOutputStream(zipFile)).use { zos ->
+                    val buf = ByteArray(16 * 1024)
+                    for (f in files) {
+                        zos.putNextEntry(java.util.zip.ZipEntry(f.name))
+                        java.io.FileInputStream(f).use { fis ->
+                            while (true) {
+                                val n = fis.read(buf)
+                                if (n <= 0) break
+                                zos.write(buf, 0, n)
+                            }
+                        }
+                        zos.closeEntry()
+                    }
+                }
+                mainHandler.post { onDone(zipFile, files.size, null) }
+            } catch (e: Exception) {
+                mainHandler.post { onDone(null, 0, e.message ?: "Erro ao gerar backup .tdbl") }
+            }
+        }
+    }
+
     private fun httpGetText(urlStr: String): String? {
         var conn: HttpURLConnection? = null
         return try {

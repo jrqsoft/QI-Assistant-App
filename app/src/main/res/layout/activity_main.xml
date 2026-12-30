@@ -111,6 +111,48 @@
                 android:text="RAM real: 0.0 MiB · Teto 1/8 RAM: -- MiB"
                 android:textColor="@color/qi_emerald"
                 android:textSize="12sp" />
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="10dp"
+                android:orientation="horizontal">
+
+                <Button
+                    android:id="@+id/btn_export_json"
+                    android:layout_width="0dp"
+                    android:layout_height="36dp"
+                    android:layout_weight="1"
+                    android:background="@drawable/bg_btn_secondary"
+                    android:text="@string/btn_export_json"
+                    android:textAllCaps="false"
+                    android:textColor="@color/qi_cyan"
+                    android:textSize="11.5sp" />
+
+                <Button
+                    android:id="@+id/btn_export_tdbl"
+                    android:layout_width="0dp"
+                    android:layout_height="36dp"
+                    android:layout_marginStart="6dp"
+                    android:layout_weight="1"
+                    android:background="@drawable/bg_btn_secondary"
+                    android:text="@string/btn_export_tdbl"
+                    android:textAllCaps="false"
+                    android:textColor="@color/qi_amber"
+                    android:textSize="11.5sp" />
+
+                <Button
+                    android:id="@+id/btn_import_json"
+                    android:layout_width="0dp"
+                    android:layout_height="36dp"
+                    android:layout_marginStart="6dp"
+                    android:layout_weight="1"
+                    android:background="@drawable/bg_btn_secondary"
+                    android:text="@string/btn_import_json"
+                    android:textAllCaps="false"
+                    android:textColor="@color/qi_emerald"
+                    android:textSize="11.5sp" />
+            </LinearLayout>
         </LinearLayout>
 
         <!-- Card 2: Motor Neural Local (Buscar no Repositório + Carregar / Descarregar) -->

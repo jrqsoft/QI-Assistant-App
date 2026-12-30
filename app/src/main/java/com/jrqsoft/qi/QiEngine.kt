@@ -117,6 +117,7 @@ class QiEngine private constructor(private val appContext: Context) {
     external fun nativeTeachAndCommit(prompt: String, answer: String): Boolean
     external fun nativeGetStatus(): LongArray
     external fun nativeGetMemoryStats(): LongArray
+    external fun nativeExportVaultJson(outPath: String, area: String, subarea: String, auditor: String): Int
     external fun nativeClose()
 
     fun addListener(listener: Listener) {

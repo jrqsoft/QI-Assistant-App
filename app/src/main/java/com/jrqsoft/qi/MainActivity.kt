@@ -11,25 +11,24 @@ import android.provider.Settings
 import android.text.InputType
 import android.text.format.Formatter
 import android.view.View
-import android.widget.AdapterView
-import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ProgressBar
-import android.widget.Spinner
 import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
+import java.io.File
 
 /**
- * Dashboard principal do QI Assistant App v0.2.0:
+ * Dashboard principal do QI Assistant App v0.2.4:
  *  - Botão flutuante sobre qualquer app
- *  - Barra "Tamanho do QI" em tempo real (lições, bytes < 4 GiB, VmRSS, teto 1/8 RAM)
- *  - Motor Neural Local: buscar catálogo no repositório GitHub, baixar GGUF, Carregar / Descarregar com 1 toque
+ *  - Barra "Tamanho do QI" em tempo real + Exportar JSON / Backup .tdbl / Importar JSON
+ *  - Motor Neural Local: buscar catálogo no GitHub, baixar GGUF, Carregar / Trocar / Descarregar
  *  - Cérebros Certificados (QI-Certification): sincronizar áreas certificadas direto no Flash O(1)
  *  - Modo Infantil / Família protegido por PIN de 4 dígitos
  */
@@ -38,11 +37,14 @@ class MainActivity : AppCompatActivity(), QiEngine.Listener, QiModelManager.List
     private lateinit var engine: QiEngine
     private lateinit var modelManager: QiModelManager
 
-    // Flash / RAM metrics
+    // Flash / RAM metrics + Export/Import
     private lateinit var tvLessonsCount: TextView
     private lateinit var tvFlashBytes: TextView
     private lateinit var tvRamMetrics: TextView
     private lateinit var pbQiSize: ProgressBar
+    private lateinit var btnExportJson: Button
+    private lateinit var btnExportTdbl: Button
+    private lateinit var btnImportJson: Button
 
     // Neural model loader / unloader
     private lateinit var tvModelRuntimeStatus: TextView
@@ -85,6 +87,28 @@ class MainActivity : AppCompatActivity(), QiEngine.Listener, QiModelManager.List
             refreshPermissionsUi()
         }
 
+    private val importJsonLauncher =
+        registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
+            if (uri == null) return@registerForActivityResult
+            try {
+                val jsonText = contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
+                if (jsonText.isNullOrBlank()) {
+                    Toast.makeText(this, "Arquivo JSON vazio.", Toast.LENGTH_SHORT).show()
+                    return@registerForActivityResult
+                }
+                Toast.makeText(this, "Importando lições pro Flash O(1)...", Toast.LENGTH_SHORT).show()
+                QiCertSync.importLocalJsonIntoFlash(this, jsonText) { count, err ->
+                    if (err != null) {
+                        Toast.makeText(this, "Erro ao importar: $err", Toast.LENGTH_LONG).show()
+                    } else {
+                        Toast.makeText(this, "⚡ $count lições importadas no Cofre Flash!", Toast.LENGTH_LONG).show()
+                    }
+                }
+            } catch (e: Exception) {
+                Toast.makeText(this, "Falha ao abrir arquivo: ${e.message}", Toast.LENGTH_LONG).show()
+            }
+        }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
@@ -123,6 +147,9 @@ class MainActivity : AppCompatActivity(), QiEngine.Listener, QiModelManager.List
         tvFlashBytes = findViewById(R.id.tv_flash_bytes)
         tvRamMetrics = findViewById(R.id.tv_ram_metrics)
         pbQiSize = findViewById(R.id.pb_qi_size)
+        btnExportJson = findViewById(R.id.btn_export_json)
+        btnExportTdbl = findViewById(R.id.btn_export_tdbl)
+        btnImportJson = findViewById(R.id.btn_import_json)
 
         tvModelRuntimeStatus = findViewById(R.id.tv_model_runtime_status)
         btnFetchModels = findViewById(R.id.btn_fetch_models)
@@ -159,6 +186,24 @@ class MainActivity : AppCompatActivity(), QiEngine.Listener, QiModelManager.List
     }
 
     private fun setupListeners() {
+        btnExportJson.setOnClickListener { promptExportJson() }
+
+        btnExportTdbl.setOnClickListener {
+            Toast.makeText(this, "Empacotando backup binário .tdbl...", Toast.LENGTH_SHORT).show()
+            QiCertSync.exportVaultBinaryZip(this) { file, fileCount, err ->
+                if (err != null || file == null) {
+                    Toast.makeText(this, err ?: "Erro ao exportar .tdbl", Toast.LENGTH_LONG).show()
+                } else {
+                    Toast.makeText(this, "📦 Backup .tdbl pronto ($fileCount arquivos)!", Toast.LENGTH_SHORT).show()
+                    shareExportedFile(file, "application/zip", "Backup do Cofre Flash QI (.tdbl)")
+                }
+            }
+        }
+
+        btnImportJson.setOnClickListener {
+            importJsonLauncher.launch(arrayOf("application/json", "text/plain", "*/*"))
+        }
+
         btnFetchModels.setOnClickListener {
             tvModelRuntimeStatus.text = "🔄 Consultando models/manifest.json no GitHub..."
             modelManager.fetchCatalogFromRepo { models, fromNet ->
@@ -185,6 +230,7 @@ class MainActivity : AppCompatActivity(), QiEngine.Listener, QiModelManager.List
                     .setPositiveButton("Apagar") { _, _ ->
                         modelManager.deleteModelFile(spec)
                         Toast.makeText(this, "Modelo removido.", Toast.LENGTH_SHORT).show()
+                        renderModelCards()
                         refreshModelControlsUi()
                     }
                     .setNegativeButton("Cancelar", null)
@@ -202,9 +248,11 @@ class MainActivity : AppCompatActivity(), QiEngine.Listener, QiModelManager.List
 
         btnLoadUnloadModel.setOnClickListener {
             val spec = selectedModel ?: return@setOnClickListener
-            if (modelManager.runtimeState == ModelRuntimeState.LOADED ||
-                modelManager.runtimeState == ModelRuntimeState.LOADING
-            ) {
+            val isRunning = (modelManager.runtimeState == ModelRuntimeState.LOADED ||
+                modelManager.runtimeState == ModelRuntimeState.LOADING)
+            val isSameModel = (modelManager.activeModel?.id == spec.id)
+
+            if (isRunning && isSameModel) {
                 modelManager.unloadModel()
                 Toast.makeText(this, "Descarregando modelo... voltando 100% ao Flash O(1) QI.", Toast.LENGTH_SHORT).show()
             } else {
@@ -425,12 +473,19 @@ class MainActivity : AppCompatActivity(), QiEngine.Listener, QiModelManager.List
                 }
             }
 
-            if (state == ModelRuntimeState.LOADED || state == ModelRuntimeState.LOADING) {
+            val isRunning = (state == ModelRuntimeState.LOADED || state == ModelRuntimeState.LOADING)
+            val isSameModel = (modelManager.activeModel?.id == spec.id)
+
+            if (isRunning && isSameModel) {
                 btnLoadUnloadModel.text = getString(R.string.btn_unload_model)
                 btnLoadUnloadModel.setBackgroundResource(R.drawable.bg_btn_danger)
                 btnLoadUnloadModel.isEnabled = true
             } else {
-                btnLoadUnloadModel.text = getString(R.string.btn_load_model)
+                btnLoadUnloadModel.text = if (isRunning) {
+                    getString(R.string.btn_switch_model)
+                } else {
+                    getString(R.string.btn_load_model)
+                }
                 btnLoadUnloadModel.setBackgroundResource(
                     if (downloaded && !QiPrefs.isKidsModeEnabled(this)) R.drawable.bg_btn_emerald
                     else R.drawable.bg_btn_secondary
@@ -438,6 +493,54 @@ class MainActivity : AppCompatActivity(), QiEngine.Listener, QiModelManager.List
                 btnLoadUnloadModel.isEnabled = downloaded && !QiPrefs.isKidsModeEnabled(this)
             }
         }
+    }
+
+    private fun promptExportJson() {
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(12), dp(20), dp(4))
+        }
+        val etArea = EditText(this).apply {
+            hint = "Área (ex: Geral, Medicina, Engenharia)"
+            setText("Comunidade")
+        }
+        val etAuditor = EditText(this).apply {
+            hint = "Seu @usuario no GitHub (ex: @jrqsoft)"
+            setText("@jrqsoft")
+        }
+        box.addView(etArea)
+        box.addView(etAuditor)
+
+        AlertDialog.Builder(this)
+            .setTitle("📤 Exportar Cofre para JSON")
+            .setMessage("Gera um arquivo .json pronto para compartilhar no WhatsApp ou abrir PR no QI-Certification.")
+            .setView(box)
+            .setPositiveButton("Exportar e Compartilhar") { _, _ ->
+                val area = etArea.text?.toString()?.trim().orEmpty().ifEmpty { "Comunidade" }
+                val aud = etAuditor.text?.toString()?.trim().orEmpty().ifEmpty { "@usuario" }
+                Toast.makeText(this, "Exportando Cofre Flash...", Toast.LENGTH_SHORT).show()
+                QiCertSync.exportVaultJsonFile(this, area, "Cofre Local", aud) { file, count, err ->
+                    if (err != null || file == null) {
+                        Toast.makeText(this, err ?: "Erro na exportação", Toast.LENGTH_LONG).show()
+                    } else {
+                        Toast.makeText(this, "📤 $count lições exportadas!", Toast.LENGTH_SHORT).show()
+                        shareExportedFile(file, "application/json", "Cofre QI ($count lições)")
+                    }
+                }
+            }
+            .setNegativeButton("Cancelar", null)
+            .show()
+    }
+
+    private fun shareExportedFile(file: File, mimeType: String, subject: String) {
+        val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
+        val intent = Intent(Intent.ACTION_SEND).apply {
+            type = mimeType
+            putExtra(Intent.EXTRA_STREAM, uri)
+            putExtra(Intent.EXTRA_SUBJECT, subject)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        startActivity(Intent.createChooser(intent, "Compartilhar $subject"))
     }
 
     private fun fetchCertifiedPacks(silent: Boolean) {

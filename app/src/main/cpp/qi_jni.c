@@ -834,6 +834,209 @@ Java_com_jrqsoft_qi_QiEngine_nativeGetMemoryStats(JNIEnv *env, jobject thiz) {
     return arr;
 }
 
+static void write_json_escaped(FILE *fp, const char *s, size_t len) {
+    fputc('"', fp);
+    for (size_t i = 0; i < len; ++i) {
+        unsigned char c = (unsigned char)s[i];
+        switch (c) {
+            case '"':  fputs("\\\"", fp); break;
+            case '\\': fputs("\\\\", fp); break;
+            case '\b': fputs("\\b", fp);  break;
+            case '\f': fputs("\\f", fp);  break;
+            case '\n': fputs("\\n", fp);  break;
+            case '\r': fputs("\\r", fp);  break;
+            case '\t': fputs("\\t", fp);  break;
+            default:
+                if (c < 0x20u) {
+                    fprintf(fp, "\\u%04x", (unsigned)c);
+                } else {
+                    fputc((int)c, fp);
+                }
+                break;
+        }
+    }
+    fputc('"', fp);
+}
+
+/*
+ * Exporta todas as lições CERTA commitadas no Cofre Flash (.tdbl) para JSON
+ * compatível com jrqsoft/QI-Certification e importação direta no app.
+ * Retorna o número de lições exportadas (>= 0), ou < 0 em caso de erro.
+ */
+JNIEXPORT jint JNICALL
+Java_com_jrqsoft_qi_QiEngine_nativeExportVaultJson(JNIEnv *env,
+                                                   jobject thiz,
+                                                   jstring outPath,
+                                                   jstring area,
+                                                   jstring subarea,
+                                                   jstring auditor) {
+    (void)thiz;
+    const char *c_out = (*env)->GetStringUTFChars(env, outPath, NULL);
+    const char *c_area = (*env)->GetStringUTFChars(env, area, NULL);
+    const char *c_sub = (*env)->GetStringUTFChars(env, subarea, NULL);
+    const char *c_aud = (*env)->GetStringUTFChars(env, auditor, NULL);
+    if (!c_out) {
+        if (c_area) (*env)->ReleaseStringUTFChars(env, area, c_area);
+        if (c_sub) (*env)->ReleaseStringUTFChars(env, subarea, c_sub);
+        if (c_aud) (*env)->ReleaseStringUTFChars(env, auditor, c_aud);
+        return -1;
+    }
+
+    const char *area_s = (c_area && c_area[0]) ? c_area : "Comunidade";
+    const char *sub_s  = (c_sub  && c_sub[0])  ? c_sub  : "Cofre Local";
+    const char *aud_s  = (c_aud  && c_aud[0])  ? c_aud  : "@usuario";
+
+    pthread_mutex_lock(&g_vault_lock);
+    if (!g_vault || g_vault_dir[0] == '\0') {
+        pthread_mutex_unlock(&g_vault_lock);
+        (*env)->ReleaseStringUTFChars(env, outPath, c_out);
+        if (c_area) (*env)->ReleaseStringUTFChars(env, area, c_area);
+        if (c_sub) (*env)->ReleaseStringUTFChars(env, subarea, c_sub);
+        if (c_aud) (*env)->ReleaseStringUTFChars(env, auditor, c_aud);
+        return -2;
+    }
+
+    /* Read manifest to enumerate all committed < 4 GiB segments */
+    char man_path[640];
+    snprintf(man_path, sizeof(man_path), "%s/qi_manifest.bin", g_vault_dir);
+    int mfd = open(man_path, O_RDONLY);
+    if (mfd < 0) {
+        pthread_mutex_unlock(&g_vault_lock);
+        (*env)->ReleaseStringUTFChars(env, outPath, c_out);
+        if (c_area) (*env)->ReleaseStringUTFChars(env, area, c_area);
+        if (c_sub) (*env)->ReleaseStringUTFChars(env, subarea, c_sub);
+        if (c_aud) (*env)->ReleaseStringUTFChars(env, auditor, c_aud);
+        return 0;
+    }
+
+    typedef struct {
+        char     magic[8];
+        uint32_t version;
+        uint32_t segment_count;
+        uint32_t committed_total;
+        uint32_t rollover_limit;
+        uint64_t reserved[5];
+    } local_man_hdr_t;
+
+    local_man_hdr_t mhdr;
+    if (pread(mfd, &mhdr, sizeof(mhdr), 0) != (ssize_t)sizeof(mhdr) ||
+        memcmp(mhdr.magic, QI_VAULT_MAN_MAGIC, 8) != 0) {
+        close(mfd);
+        pthread_mutex_unlock(&g_vault_lock);
+        (*env)->ReleaseStringUTFChars(env, outPath, c_out);
+        if (c_area) (*env)->ReleaseStringUTFChars(env, area, c_area);
+        if (c_sub) (*env)->ReleaseStringUTFChars(env, subarea, c_sub);
+        if (c_aud) (*env)->ReleaseStringUTFChars(env, auditor, c_aud);
+        return -3;
+    }
+
+    qi_seg_info_t *segs = NULL;
+    if (mhdr.segment_count > 0) {
+        size_t sbytes = (size_t)mhdr.segment_count * sizeof(qi_seg_info_t);
+        segs = (qi_seg_info_t *)malloc(sbytes);
+        if (!segs || pread(mfd, segs, sbytes, (off_t)sizeof(mhdr)) != (ssize_t)sbytes) {
+            free(segs);
+            close(mfd);
+            pthread_mutex_unlock(&g_vault_lock);
+            (*env)->ReleaseStringUTFChars(env, outPath, c_out);
+            if (c_area) (*env)->ReleaseStringUTFChars(env, area, c_area);
+            if (c_sub) (*env)->ReleaseStringUTFChars(env, subarea, c_sub);
+            if (c_aud) (*env)->ReleaseStringUTFChars(env, auditor, c_aud);
+            return -4;
+        }
+    }
+    close(mfd);
+
+    FILE *fp = fopen(c_out, "wb");
+    if (!fp) {
+        free(segs);
+        pthread_mutex_unlock(&g_vault_lock);
+        (*env)->ReleaseStringUTFChars(env, outPath, c_out);
+        if (c_area) (*env)->ReleaseStringUTFChars(env, area, c_area);
+        if (c_sub) (*env)->ReleaseStringUTFChars(env, subarea, c_sub);
+        if (c_aud) (*env)->ReleaseStringUTFChars(env, auditor, c_aud);
+        return -5;
+    }
+
+    fprintf(fp, "{\n  \"pack_id\": \"qi-local-export\",\n  \"area\": ");
+    write_json_escaped(fp, area_s, strlen(area_s));
+    fprintf(fp, ",\n  \"subarea\": ");
+    write_json_escaped(fp, sub_s, strlen(sub_s));
+    fprintf(fp, ",\n  \"records\": [\n");
+
+    int exported = 0;
+    for (uint32_t s = 0; s < mhdr.segment_count; ++s) {
+        char spath[640];
+        snprintf(spath, sizeof(spath), "%s/%s", g_vault_dir, segs[s].filename);
+        int sfd = open(spath, O_RDONLY);
+        if (sfd < 0) continue;
+
+        qi_learn_file_hdr_t fhdr;
+        if (pread(sfd, &fhdr, sizeof(fhdr), 0) != (ssize_t)sizeof(fhdr) ||
+            memcmp(fhdr.magic, QI_LEARN_MAGIC, 8) != 0) {
+            close(sfd);
+            continue;
+        }
+
+        uint64_t off = sizeof(fhdr);
+        uint64_t limit = segs[s].byte_size;
+        while (off + sizeof(qi_learn_rec_hdr_t) <= limit) {
+            qi_learn_rec_hdr_t rh;
+            if (pread(sfd, &rh, sizeof(rh), (off_t)off) != (ssize_t)sizeof(rh)) break;
+            if (rh.word_op_count > QI_MAX_INDEX_WORDS) break;
+
+            uint64_t wbytes = (uint64_t)rh.word_op_count * sizeof(uint64_t);
+            uint64_t rec_sz = sizeof(rh) + wbytes + rh.prompt_len + rh.response_len + rh.correction_len;
+            if (off + rec_sz > limit) break;
+
+            if (rh.verdict == QI_VERDICT_CERTA && rh.confidence > 0 &&
+                rh.prompt_len > 0 && rh.response_len > 0) {
+                char *pbuf = (char *)malloc((size_t)rh.prompt_len + 1u);
+                char *rbuf = (char *)malloc((size_t)rh.response_len + 1u);
+                if (pbuf && rbuf) {
+                    uint64_t p_off = off + sizeof(rh) + wbytes;
+                    uint64_t r_off = p_off + rh.prompt_len;
+                    if (pread(sfd, pbuf, rh.prompt_len, (off_t)p_off) == (ssize_t)rh.prompt_len &&
+                        pread(sfd, rbuf, rh.response_len, (off_t)r_off) == (ssize_t)rh.response_len) {
+                        pbuf[rh.prompt_len] = '\0';
+                        rbuf[rh.response_len] = '\0';
+                        if (!is_placeholder_response(rbuf)) {
+                            if (exported > 0) fputs(",\n", fp);
+                            fprintf(fp, "    {\n      \"id\": \"qi-exp-%05d\",\n      \"estado\": \"certified\",\n      \"area\": ", exported + 1);
+                            write_json_escaped(fp, area_s, strlen(area_s));
+                            fputs(",\n      \"subarea\": ", fp);
+                            write_json_escaped(fp, sub_s, strlen(sub_s));
+                            fputs(",\n      \"pergunta\": ", fp);
+                            write_json_escaped(fp, pbuf, rh.prompt_len);
+                            fputs(",\n      \"resposta\": ", fp);
+                            write_json_escaped(fp, rbuf, rh.response_len);
+                            fputs(",\n      \"auditor_declarado\": ", fp);
+                            write_json_escaped(fp, aud_s, strlen(aud_s));
+                            fputs(",\n      \"commit_sha\": \"local\"\n    }", fp);
+                            exported++;
+                        }
+                    }
+                }
+                free(pbuf);
+                free(rbuf);
+            }
+            off += rec_sz;
+        }
+        close(sfd);
+    }
+
+    fprintf(fp, "\n  ]\n}\n");
+    fclose(fp);
+    free(segs);
+    pthread_mutex_unlock(&g_vault_lock);
+
+    (*env)->ReleaseStringUTFChars(env, outPath, c_out);
+    if (c_area) (*env)->ReleaseStringUTFChars(env, area, c_area);
+    if (c_sub) (*env)->ReleaseStringUTFChars(env, subarea, c_sub);
+    if (c_aud) (*env)->ReleaseStringUTFChars(env, auditor, c_aud);
+    return (jint)exported;
+}
+
 JNIEXPORT void JNICALL
 Java_com_jrqsoft_qi_QiEngine_nativeClose(JNIEnv *env, jobject thiz) {
     (void)thiz;
