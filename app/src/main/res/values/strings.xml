@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">QI Assistant</string>
-    <string name="app_subtitle">v0.2.5 · Duas Cabeças · Teto RAM Ajustável · Sem nuvem</string>
+    <string name="app_subtitle">v0.2.6 · Duas Cabeças · Coprocessador C11 · Sem nuvem</string>
 
     <string name="notif_channel_name">Botão Flutuante QI</string>
     <string name="notif_channel_desc">Mantém o botão flutuante do assistente QI ativo sobre outros aplicativos.</string>
@@ -20,12 +20,13 @@
     <string name="main_flash_fmt">Flash ativo: %1$s / %2$s (&lt; 4 GiB)</string>
     <string name="main_ram_fmt">RAM real: %1$.1f MiB · Teto 1/8 RAM: %2$d MiB (LMK: %3$d)</string>
 
-    <string name="panel_title">QI Assistente v0.2.5</string>
+    <string name="panel_title">QI Assistente v0.2.6</string>
     <string name="panel_qi_size_fmt">%1$d lições · %2$s</string>
     <string name="badge_ready">⚡ Flash O(1) pronto</string>
     <string name="badge_listening">🎙️ Ouvindo você em tempo real...</string>
     <string name="badge_flash_hit">⚡ Flash HIT · %1$d µs</string>
     <string name="badge_flash_ctx">⚡ Flash Contexto · %1$d µs</string>
+    <string name="badge_math_alu">🧮 Coprocessador C11 · %1$d µs</string>
     <string name="badge_loyal_streaming">🧠 Modelo local gerando...</string>
     <string name="badge_loyal_done">🧠 Modelo local · %1$d ms (Quarentena)</string>
     <string name="badge_quarantine">🧪 Ainda não está no Flash</string>
@@ -33,6 +34,7 @@
     <string name="quarantine_title">🧪 Resposta em Quarentena — gravar no Flash?</string>
     <string name="quarantine_miss_title">🧠 Ainda não sei essa — quer me ensinar agora?</string>
     <string name="quarantine_hit_title">⚡ Respondido do Flash — quer corrigir ou atualizar?</string>
+    <string name="quarantine_math_title">🧮 Calculado direto na CPU (0% LLM) — quer personalizar?</string>
     <string name="btn_commit">Sim, gravar</string>
     <string name="btn_teach">✏️ Ensinar resposta</string>
     <string name="btn_reteach">✏️ Corrigir / Re-ensinar</string>

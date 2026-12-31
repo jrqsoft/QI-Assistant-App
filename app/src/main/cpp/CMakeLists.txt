@@ -9,6 +9,7 @@ add_library(qi_jni SHARED
     "${QI_CORE_DIR}/qi_tdb.c"
     "${QI_CORE_DIR}/qi_vault.c"
     "${QI_CORE_DIR}/qi_audio_hook.c"
+    "${QI_CORE_DIR}/qi_math_eval.c"
 )
 
 target_include_directories(qi_jni PRIVATE

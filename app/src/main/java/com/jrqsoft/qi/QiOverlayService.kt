@@ -661,8 +661,12 @@ class QiOverlayService : Service(), QiEngine.Listener {
                 btnQuarantineTeach?.text = getString(R.string.btn_teach)
                 quarantineBar?.visibility = View.VISIBLE
             }
-            QiAnswerSource.FLASH_HIT, QiAnswerSource.FLASH_CONTEXT_HIT -> {
-                tvQuarantineTitle?.text = getString(R.string.quarantine_hit_title)
+            QiAnswerSource.FLASH_HIT, QiAnswerSource.FLASH_CONTEXT_HIT, QiAnswerSource.MATH_ALU -> {
+                tvQuarantineTitle?.text = if (source == QiAnswerSource.MATH_ALU) {
+                    getString(R.string.quarantine_math_title)
+                } else {
+                    getString(R.string.quarantine_hit_title)
+                }
                 btnQuarantineCommit?.visibility = View.GONE
                 btnQuarantineTeach?.text = getString(R.string.btn_reteach)
                 quarantineBar?.visibility = View.VISIBLE
@@ -717,6 +721,12 @@ class QiOverlayService : Service(), QiEngine.Listener {
                         tvPanelLatency?.text = if (QiPrefs.isKidsModeEnabled(this)) "🛡️ $badgeText" else badgeText
                         placeholder.badge?.text = badgeText
                         placeholder.badge?.setTextColor(ContextCompat.getColor(this, R.color.qi_cyan))
+                    }
+                    QiAnswerSource.MATH_ALU -> {
+                        val badgeText = getString(R.string.badge_math_alu, resp.latencyUs)
+                        tvPanelLatency?.text = badgeText
+                        placeholder.badge?.text = badgeText
+                        placeholder.badge?.setTextColor(ContextCompat.getColor(this, R.color.qi_emerald))
                     }
                     QiAnswerSource.LOYAL_STREAM -> {
                         val ms = (resp.latencyUs / 1000L).coerceAtLeast(1L)

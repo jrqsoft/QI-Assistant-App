@@ -12,8 +12,8 @@ android {
         applicationId = "com.jrqsoft.qi"
         minSdk = 26
         targetSdk = 35
-        versionCode = 10
-        versionName = "0.2.5-qi-bridge-ram"
+        versionCode = 12
+        versionName = "0.2.6-qi-math-alu"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "x86_64")

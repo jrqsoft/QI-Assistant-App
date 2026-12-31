@@ -41,6 +41,7 @@ data class QiStatus(
 enum class QiAnswerSource {
     FLASH_HIT,
     FLASH_CONTEXT_HIT,
+    MATH_ALU,
     LOYAL_STREAM,
     QUARANTINE_MISS
 }
@@ -332,8 +333,8 @@ class QiEngine private constructor(private val appContext: Context) {
                     val code = lookup.substring(0, firstBar)
                     val latencyUs = lookup.substring(firstBar + 1, secondBar).toLongOrNull() ?: 0L
                     val body = lookup.substring(secondBar + 1)
-                    if ((code == "1" || code == "2") && body.isNotEmpty()) {
-                        if (kidsMode && !QiSafety.isSafeForFamily(body)) {
+                    if ((code == "1" || code == "2" || code == "4") && body.isNotEmpty()) {
+                        if (code != "4" && kidsMode && !QiSafety.isSafeForFamily(body)) {
                             val blockedMsg = "🛡️ Conteúdo bloqueado pelo Modo Infantil."
                             mainHandler.post {
                                 onComplete(
@@ -342,7 +343,11 @@ class QiEngine private constructor(private val appContext: Context) {
                             }
                             return@execute
                         }
-                        val src = if (code == "1") QiAnswerSource.FLASH_HIT else QiAnswerSource.FLASH_CONTEXT_HIT
+                        val src = when (code) {
+                            "1" -> QiAnswerSource.FLASH_HIT
+                            "4" -> QiAnswerSource.MATH_ALU
+                            else -> QiAnswerSource.FLASH_CONTEXT_HIT
+                        }
                         recordTurn(prompt, body)
                         val st = readStatusSync()
                         mainHandler.post {
@@ -528,9 +533,11 @@ class QiEngine private constructor(private val appContext: Context) {
             val payload = JSONObject().apply {
                 put("model", "loyal")
                 put("stream", true)
+                put("cache_prompt", true)
                 put("max_tokens", 180)
-                put("temperature", 0.7)
+                put("temperature", 0.25)
                 put("top_p", 0.9)
+                put("repeat_penalty", 1.15)
                 put("chat_template_kwargs", JSONObject().apply {
                     put("enable_thinking", false)
                 })

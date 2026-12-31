@@ -27,6 +27,7 @@
 #include <unistd.h>
 
 #include "qi_audio_hook.h"
+#include "qi_math_eval.h"
 #include "qi_prompt.h"
 #include "qi_tdb.h"
 #include "qi_vault.h"
@@ -626,6 +627,7 @@ Java_com_jrqsoft_qi_QiEngine_nativeAsk(JNIEnv *env, jobject thiz, jstring prompt
  * Consulta rápida sem poluir staging:
  *   "1|<us>|<resposta>" = HIT O(1) exato (canônico ou raw) + já dispara QIAU
  *   "2|<us>|<resposta>" = HIT por contexto/palavras-chave no Flash + já dispara QIAU
+ *   "4|<us>|<resposta>" = Coprocessador Matemático C11 (__int128 + <math.h>) + já dispara QIAU
  *   "0|<us>|"           = MISS
  */
 JNIEXPORT jstring JNICALL
@@ -650,10 +652,10 @@ Java_com_jrqsoft_qi_QiEngine_nativeLookupOnly(JNIEnv *env, jobject thiz, jstring
     uint64_t elapsed_us = (now_ns() - t0) / 1000u;
 
     pthread_mutex_unlock(&g_vault_lock);
-    (*env)->ReleaseStringUTFChars(env, prompt, q);
 
     char hdr[64];
     if (hit_kind > 0 && resp_copy) {
+        (*env)->ReleaseStringUTFChars(env, prompt, q);
         qi_audio_emit_sentences(resp_copy, resp_len, seq_op64, QI_AUDIO_FLAG_CACHE_HIT);
         int hlen = snprintf(hdr, sizeof(hdr), "%d|%llu|", hit_kind, (unsigned long long)elapsed_us);
         size_t total = (size_t)hlen + resp_len;
@@ -670,6 +672,23 @@ Java_com_jrqsoft_qi_QiEngine_nativeLookupOnly(JNIEnv *env, jobject thiz, jstring
         }
         free(resp_copy);
         return res;
+    }
+
+    /* Camada 0.5: Coprocessador Matemático C11 (evita alucinação de LLM em contas!) */
+    char math_ans[256];
+    uint64_t tm0 = now_ns();
+    int is_math = qi_math_try_eval(q, math_ans, sizeof(math_ans));
+    uint64_t math_us = (now_ns() - tm0) / 1000u;
+    (*env)->ReleaseStringUTFChars(env, prompt, q);
+
+    if (is_math) {
+        size_t mlen = strlen(math_ans);
+        qi_audio_emit_sentences(math_ans, mlen, seq_op64, QI_AUDIO_FLAG_CACHE_HIT);
+        char out[320];
+        int n = snprintf(out, sizeof(out), "4|%llu|%s", (unsigned long long)math_us, math_ans);
+        if (n > 0) {
+            return new_jstring_utf8(env, out, (size_t)n);
+        }
     }
 
     int hlen = snprintf(hdr, sizeof(hdr), "0|%llu|", (unsigned long long)elapsed_us);
