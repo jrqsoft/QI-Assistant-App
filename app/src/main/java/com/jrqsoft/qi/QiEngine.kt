@@ -452,11 +452,7 @@ class QiEngine private constructor(private val appContext: Context) {
                         return@execute
                     }
                     if (trimmed.isNotEmpty()) {
-                        val resolved = if (trimmed.contains("[[CALC:")) {
-                            nativeResolveCalcTags(prompt, trimmed)
-                        } else {
-                            trimmed
-                        }
+                        val resolved = nativeResolveCalcTags(prompt, trimmed)
                         val safeAnswer = if (QiSafety.isSafeForFamily(resolved)) {
                             resolved
                         } else {
@@ -524,11 +520,7 @@ class QiEngine private constructor(private val appContext: Context) {
                     }
                     if (streamed != null && streamed.isNotBlank()) {
                         val elapsedUs = (System.nanoTime() - t0) / 1000L
-                        val resolved = if (streamed.contains("[[CALC:")) {
-                            nativeResolveCalcTags(prompt, streamed)
-                        } else {
-                            streamed
-                        }
+                        val resolved = nativeResolveCalcTags(prompt, streamed)
                         val safeAnswer = if (QiSafety.isSafeForFamily(resolved)) {
                             resolved
                         } else {

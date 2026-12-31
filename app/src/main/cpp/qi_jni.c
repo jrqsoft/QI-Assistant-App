@@ -779,14 +779,14 @@ Java_com_jrqsoft_qi_QiEngine_nativeAsk(JNIEnv *env, jobject thiz, jstring prompt
 }
 
 /*
- * Consulta rápida sem poluir staging (ordem determinística v0.2.8):
+ * Consulta rápida sem poluir staging (ordem determinística v0.2.11):
  *   1º "4|<us>|<resposta>" = Coprocessador Matemático C11 (__int128 + <math.h> + trava div/0)
  *   2º "5|<us>|<resposta>" = Fórmula ensinada no Base-3 Flash (.tdb3p) com [[CALC:...]]
- *   3º "1|<us>|<resposta>" = HIT O(1) exato no Flash .tdbl (+ resolve [[CALC:...]] se houver)
- *   4º "2|<us>|<resposta>" = HIT por contexto no Flash .tdbl (isolamento ARM64/x86)
- *   5º "4|<us>|<resposta>" = Quarentena de Fórmulas C11 embutidas (Pitágoras, Ohm, Círculo...)
+ *   3º "4|<us>|<resposta>" = Quarentena de Fórmulas C11 (Ohm/Potência, Triângulo/Áreas, Pitágoras, Resistores...)
+ *   4º "1|<us>|<resposta>" = HIT O(1) exato no Flash .tdbl (+ resolve [[CALC:...]] se houver)
+ *   5º "2|<us>|<resposta>" = HIT por contexto no Flash .tdbl (isolamento ARM64/x86)
  *   6º "5|<us>|<resposta>" = Generalização Semântica Base-3 Flash (.tdb3p, 0-MUL)
- *   7º "0|<us>|"           = MISS (segue para Cabeça Pensante Qwen local com protocolo [[CALC]])
+ *   7º "0|<us>|"           = MISS (segue para Cabeça Pensante + Auditoria ALU pós-LLM)
  */
 JNIEXPORT jstring JNICALL
 Java_com_jrqsoft_qi_QiEngine_nativeLookupOnly(JNIEnv *env, jobject thiz, jstring prompt) {
@@ -843,6 +843,23 @@ Java_com_jrqsoft_qi_QiEngine_nativeLookupOnly(JNIEnv *env, jobject thiz, jstring
         }
     }
 
+    /* Camada 0.8 (ANTES do .tdbl): Quarentena de Fórmulas C11 (evita que lição numérica antiga sequestre cálculo novo!) */
+    uint64_t tf0 = now_ns();
+    int is_formula = qi_formula_try_solve(q, math_ans, sizeof(math_ans));
+    uint64_t form_us = (now_ns() - tf0) / 1000u;
+    if (is_formula) {
+        pthread_mutex_unlock(&g_vault_lock);
+        (*env)->ReleaseStringUTFChars(env, prompt, q);
+        size_t mlen = strlen(math_ans);
+        qi_audio_emit_sentences(math_ans, mlen, 0, QI_AUDIO_FLAG_CACHE_HIT);
+        char out[576];
+        int n = snprintf(out, sizeof(out), "4|%llu|%s", (unsigned long long)form_us, math_ans);
+        if (n > 0) {
+            return new_jstring_utf8(env, out, (size_t)n);
+        }
+        return new_jstring_utf8(env, "0|0|", 4);
+    }
+
     /* Camada 1: Memória Permanente Flash .tdbl (O(1) exato + contexto isolado) */
     uint64_t seq_op64 = 0;
     char *resp_copy = NULL;
@@ -889,21 +906,7 @@ Java_com_jrqsoft_qi_QiEngine_nativeLookupOnly(JNIEnv *env, jobject thiz, jstring
         return res;
     }
 
-    /* Camada 1.5: Quarentena de Fórmulas de Engenharia C11 embutidas (Pitágoras, Ohm, Círculo...) */
-    uint64_t tf0 = now_ns();
-    int is_formula = qi_formula_try_solve(q, math_ans, sizeof(math_ans));
-    uint64_t form_us = (now_ns() - tf0) / 1000u;
     (*env)->ReleaseStringUTFChars(env, prompt, q);
-
-    if (is_formula) {
-        size_t mlen = strlen(math_ans);
-        qi_audio_emit_sentences(math_ans, mlen, 0, QI_AUDIO_FLAG_CACHE_HIT);
-        char out[576];
-        int n = snprintf(out, sizeof(out), "4|%llu|%s", (unsigned long long)form_us, math_ans);
-        if (n > 0) {
-            return new_jstring_utf8(env, out, (size_t)n);
-        }
-    }
 
     /* Camada 1.8: Generalização Semântica Base-3 (.tdb3p no Flash, 0-MUL) */
     if (b3_hit && b3_res.answer[0] != '\0') {
@@ -920,7 +923,7 @@ Java_com_jrqsoft_qi_QiEngine_nativeLookupOnly(JNIEnv *env, jobject thiz, jstring
     return new_jstring_utf8(env, hdr, (size_t)hlen);
 }
 
-/* Intercepta e executa tags [[CALC: ...]] vindas da Cabeça Pensante (Qwen) na ALU C11 */
+/* Intercepta [[CALC: ...]] e audita equações aritméticas vindas da Cabeça Pensante na ALU C11 */
 JNIEXPORT jstring JNICALL
 Java_com_jrqsoft_qi_QiEngine_nativeResolveCalcTags(JNIEnv *env, jobject thiz, jstring prompt, jstring text) {
     (void)thiz;
@@ -936,9 +939,12 @@ Java_com_jrqsoft_qi_QiEngine_nativeResolveCalcTags(JNIEnv *env, jobject thiz, js
     char resolved[2048];
     qi_calc_resolve_tags(t, vars, nv, resolved, sizeof(resolved));
 
+    char audited[2560];
+    qi_calc_audit_llm_output(resolved, audited, sizeof(audited));
+
     if (q) (*env)->ReleaseStringUTFChars(env, prompt, q);
     (*env)->ReleaseStringUTFChars(env, text, t);
-    return new_jstring_utf8(env, resolved, strlen(resolved));
+    return new_jstring_utf8(env, audited, strlen(audited));
 }
 
 /* Coloca uma resposta real na quarentena staging.tdbl + .tdb3p.stage sob chave canônica */
