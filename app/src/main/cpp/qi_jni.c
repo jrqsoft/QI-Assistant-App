@@ -185,7 +185,99 @@ static size_t qi_canonicalize_prompt(const char *in, size_t in_len, char *out, s
         w--;
     }
     out[w] = '\0';
+
+    /* Normalize common PT-BR Android voice STT errors for technical terms */
+    static const struct { const char *from; const char *to; } stt_aliases[] = {
+        {"armin 64", "arm64"},
+        {"armin64",  "arm64"},
+        {"arm 64",   "arm64"},
+        {"arma 64",  "arm64"},
+        {"arme 64",  "arm64"},
+        {"aarch 64", "arm64"},
+        {"x 86 64",  "x86_64"},
+        {"x86 64",   "x86_64"},
+        {"xis 86 64","x86_64"},
+        {"xis 86",   "x86_64"},
+        {"x 86",     "x86_64"},
+        {"c 11",     "c11"}
+    };
+    for (size_t a = 0; a < sizeof(stt_aliases) / sizeof(stt_aliases[0]); ++a) {
+        const char *needle = stt_aliases[a].from;
+        const char *repl   = stt_aliases[a].to;
+        size_t nlen = strlen(needle);
+        size_t rlen = strlen(repl);
+        char *hit = strstr(out, needle);
+        while (hit) {
+            size_t pos = (size_t)(hit - out);
+            int left_ok  = (pos == 0 || out[pos - 1u] == ' ');
+            int right_ok = (pos + nlen == w || out[pos + nlen] == ' ');
+            if (left_ok && right_ok && (w - nlen + rlen + 1u) < out_cap) {
+                memmove(out + pos + rlen, out + pos + nlen, w - (pos + nlen) + 1u);
+                memcpy(out + pos, repl, rlen);
+                w = w - nlen + rlen;
+                hit = strstr(out + pos + rlen, needle);
+            } else {
+                hit = strstr(hit + 1u, needle);
+            }
+        }
+    }
+
     return w;
+}
+
+#define QI_ARCH_ARM64 1u
+#define QI_ARCH_X86   2u
+
+static int has_token_ci(const char *s, size_t len, const char *tok) {
+    size_t tlen = strlen(tok);
+    if (tlen == 0 || tlen > len) return 0;
+    for (size_t i = 0; i + tlen <= len; ++i) {
+        int left_ok = (i == 0 || !((s[i - 1u] >= 'a' && s[i - 1u] <= 'z') ||
+                                   (s[i - 1u] >= 'A' && s[i - 1u] <= 'Z') ||
+                                   (s[i - 1u] >= '0' && s[i - 1u] <= '9') ||
+                                   s[i - 1u] == '_'));
+        if (!left_ok) continue;
+        int right_ok = (i + tlen == len || !((s[i + tlen] >= 'a' && s[i + tlen] <= 'z') ||
+                                             (s[i + tlen] >= 'A' && s[i + tlen] <= 'Z') ||
+                                             (s[i + tlen] >= '0' && s[i + tlen] <= '9') ||
+                                             s[i + tlen] == '_'));
+        if (!right_ok) continue;
+        int match = 1;
+        for (size_t k = 0; k < tlen; ++k) {
+            unsigned char c = (unsigned char)s[i + k];
+            if (c >= 'A' && c <= 'Z') c = (unsigned char)(c + 32u);
+            if (c != (unsigned char)tok[k]) { match = 0; break; }
+        }
+        if (match) return 1;
+    }
+    return 0;
+}
+
+static unsigned int detect_arch_domain(const char *s, size_t len) {
+    if (!s || len == 0) return 0u;
+    unsigned int mask = 0u;
+    static const char *const arm_toks[] = {
+        "arm64", "aarch64", "cortex", "neon", "aapcs64", "xzr", "wzr",
+        "x30", "x29", "stp", "ldp", "adrp", "bic", "lsl", "lsr", "asr"
+    };
+    static const char *const x86_toks[] = {
+        "x86_64", "x86", "amd64", "avx", "avx2", "sse", "rax", "rbx",
+        "rcx", "rdx", "rsi", "rdi", "rbp", "rsp", "rip", "rflags",
+        "lea", "andn", "shr", "sar", "cpuid", "rdtsc", "xmm", "ymm"
+    };
+    for (size_t i = 0; i < sizeof(arm_toks) / sizeof(arm_toks[0]); ++i) {
+        if (has_token_ci(s, len, arm_toks[i])) { mask |= QI_ARCH_ARM64; break; }
+    }
+    for (size_t i = 0; i < sizeof(x86_toks) / sizeof(x86_toks[0]); ++i) {
+        if (has_token_ci(s, len, x86_toks[i])) { mask |= QI_ARCH_X86; break; }
+    }
+    return mask;
+}
+
+static int arch_domains_conflict(unsigned int q_dom, unsigned int r_dom) {
+    if (q_dom == QI_ARCH_ARM64 && r_dom == QI_ARCH_X86) return 1;
+    if (q_dom == QI_ARCH_X86   && r_dom == QI_ARCH_ARM64) return 1;
+    return 0;
 }
 
 /*
@@ -247,6 +339,7 @@ static void on_qiau_audio_cb(const qi_audio_span_t *span, void *user_ctx) {
  * Latest committed matching lesson wins ties.
  */
 static int lookup_similar_in_active_segment(const qi_prompt_sig_t *qsig,
+                                            unsigned int q_arch_dom,
                                             char **out_resp,
                                             size_t *out_len) {
     *out_resp = NULL;
@@ -312,16 +405,33 @@ static int lookup_similar_in_active_segment(const qi_prompt_sig_t *qsig,
             }
 
             if (score > 0 && score >= best_score) {
+                /* Guard against ARM64 vs x86_64 architecture mixup */
+                int domain_ok = 1;
+                if (q_arch_dom != 0u && rh.prompt_len > 0) {
+                    char pprobe[256];
+                    size_t plen = rh.prompt_len < (sizeof(pprobe) - 1u) ? rh.prompt_len : (sizeof(pprobe) - 1u);
+                    uint64_t p_off = off + sizeof(rh) + wbytes;
+                    if (pread(fd, pprobe, plen, (off_t)p_off) == (ssize_t)plen) {
+                        pprobe[plen] = '\0';
+                        unsigned int r_dom = detect_arch_domain(pprobe, plen);
+                        if (arch_domains_conflict(q_arch_dom, r_dom)) {
+                            domain_ok = 0;
+                        }
+                    }
+                }
+
                 /* Verify it's not an old v0.1.0 poisoned placeholder before accepting */
-                uint64_t resp_off = off + sizeof(rh) + wbytes + rh.prompt_len;
-                char probe[64];
-                size_t probe_len = rh.response_len < (sizeof(probe) - 1u) ? rh.response_len : (sizeof(probe) - 1u);
-                if (pread(fd, probe, probe_len, (off_t)resp_off) == (ssize_t)probe_len) {
-                    probe[probe_len] = '\0';
-                    if (!is_placeholder_response(probe)) {
-                        best_score = score;
-                        best_resp_off = resp_off;
-                        best_resp_len = rh.response_len;
+                if (domain_ok) {
+                    uint64_t resp_off = off + sizeof(rh) + wbytes + rh.prompt_len;
+                    char probe[64];
+                    size_t probe_len = rh.response_len < (sizeof(probe) - 1u) ? rh.response_len : (sizeof(probe) - 1u);
+                    if (pread(fd, probe, probe_len, (off_t)resp_off) == (ssize_t)probe_len) {
+                        probe[probe_len] = '\0';
+                        if (!is_placeholder_response(probe)) {
+                            best_score = score;
+                            best_resp_off = resp_off;
+                            best_resp_len = rh.response_len;
+                        }
                     }
                 }
             }
@@ -350,7 +460,7 @@ static int lookup_similar_in_active_segment(const qi_prompt_sig_t *qsig,
 /*
  * Performs two-stage lookup under g_vault_lock:
  *  1) O(1) exact lookup on canonicalized prompt (and raw prompt for v0.1.0 compatibility)
- *  2) Bag/word_ops context lookup if exact misses
+ *  2) Bag/word_ops context lookup if exact misses (with ARM64 vs x86_64 domain isolation)
  * Returns: 1 = exact O(1) HIT, 2 = context HIT, 0 = MISS.
  */
 static int vault_lookup_smart_locked(const char *raw_q,
@@ -363,6 +473,7 @@ static int vault_lookup_smart_locked(const char *raw_q,
 
     char canon_buf[2048];
     size_t canon_len = qi_canonicalize_prompt(raw_q, raw_len, canon_buf, sizeof(canon_buf));
+    unsigned int q_arch_dom = detect_arch_domain(canon_buf, canon_len);
 
     qi_prompt_sig_t canon_sig;
     qi_prompt_analyze(&g_prompt_tbl, (const uint8_t *)canon_buf, canon_len, &canon_sig);
@@ -482,7 +593,7 @@ static int vault_lookup_smart_locked(const char *raw_q,
 
     /* 2. Smart bag/word_ops context lookup (disabled for non-commutative '-' and '/' math) */
     if (!has_non_commutative_math_op(canon_buf, canon_len)) {
-        if (lookup_similar_in_active_segment(&canon_sig, out_resp, out_resp_len) == 1) {
+        if (lookup_similar_in_active_segment(&canon_sig, q_arch_dom, out_resp, out_resp_len) == 1) {
             return 2;
         }
     }
@@ -548,7 +659,7 @@ Java_com_jrqsoft_qi_QiEngine_nativeInit(JNIEnv *env, jobject thiz, jstring vault
 
 /*
  * Retorna: "ESTADO|RESPOSTA"
- *   1 = CERTA (HIT exato ou contexto no Flash commitado)
+ *   1 = CERTA (Coprocessador C11 ou HIT exato/contexto no Flash commitado)
  *   3 = MISS (não gravado no Flash — NÃO polui staging com mensagem de placeholder!)
  */
 JNIEXPORT jstring JNICALL
@@ -560,6 +671,20 @@ Java_com_jrqsoft_qi_QiEngine_nativeAsk(JNIEnv *env, jobject thiz, jstring prompt
         return new_jstring_utf8(env, "3|Erro: prompt inválido.", 25);
     }
     size_t q_len = strlen(q);
+
+    /* 0. Coprocessador Matemático C11 PRIMEIRO (determinístico na CPU, antes do Flash!) */
+    char math_ans[256];
+    if (qi_math_try_eval(q, math_ans, sizeof(math_ans))) {
+        (*env)->ReleaseStringUTFChars(env, prompt, q);
+        size_t mlen = strlen(math_ans);
+        qi_audio_emit_sentences(math_ans, mlen, 0, QI_AUDIO_FLAG_CACHE_HIT);
+        char out[320];
+        int n = snprintf(out, sizeof(out), "1|%s", math_ans);
+        if (n > 0) {
+            return new_jstring_utf8(env, out, (size_t)n);
+        }
+        return new_jstring_utf8(env, "3|Erro de buffer.", 17);
+    }
 
     pthread_mutex_lock(&g_vault_lock);
     if (!g_vault) {
@@ -624,11 +749,11 @@ Java_com_jrqsoft_qi_QiEngine_nativeAsk(JNIEnv *env, jobject thiz, jstring prompt
 }
 
 /*
- * Consulta rápida sem poluir staging:
- *   "1|<us>|<resposta>" = HIT O(1) exato (canônico ou raw) + já dispara QIAU
- *   "2|<us>|<resposta>" = HIT por contexto/palavras-chave no Flash + já dispara QIAU
- *   "4|<us>|<resposta>" = Coprocessador Matemático C11 (__int128 + <math.h>) + já dispara QIAU
- *   "0|<us>|"           = MISS
+ * Consulta rápida sem poluir staging (ordem determinística v0.2.7):
+ *   1º "4|<us>|<resposta>" = Coprocessador Matemático C11 (__int128 + <math.h> + guarda div/0)
+ *   2º "1|<us>|<resposta>" = HIT O(1) exato no Flash (canônico ou raw) + QIAU
+ *   3º "2|<us>|<resposta>" = HIT por contexto/palavras-chave (isolamento ARM64/x86) + QIAU
+ *   4º "0|<us>|"           = MISS (segue para Cabeça Pensante Qwen local)
  */
 JNIEXPORT jstring JNICALL
 Java_com_jrqsoft_qi_QiEngine_nativeLookupOnly(JNIEnv *env, jobject thiz, jstring prompt) {
@@ -636,6 +761,24 @@ Java_com_jrqsoft_qi_QiEngine_nativeLookupOnly(JNIEnv *env, jobject thiz, jstring
     const char *q = (*env)->GetStringUTFChars(env, prompt, NULL);
     if (!q) return new_jstring_utf8(env, "0|0|", 4);
     size_t q_len = strlen(q);
+
+    /* Camada 0 (PRIMEIRO): Coprocessador Matemático C11 antes do Flash e antes da LLM! */
+    char math_ans[256];
+    uint64_t tm0 = now_ns();
+    int is_math = qi_math_try_eval(q, math_ans, sizeof(math_ans));
+    uint64_t math_us = (now_ns() - tm0) / 1000u;
+
+    if (is_math) {
+        (*env)->ReleaseStringUTFChars(env, prompt, q);
+        size_t mlen = strlen(math_ans);
+        qi_audio_emit_sentences(math_ans, mlen, 0, QI_AUDIO_FLAG_CACHE_HIT);
+        char out[320];
+        int n = snprintf(out, sizeof(out), "4|%llu|%s", (unsigned long long)math_us, math_ans);
+        if (n > 0) {
+            return new_jstring_utf8(env, out, (size_t)n);
+        }
+        return new_jstring_utf8(env, "0|0|", 4);
+    }
 
     pthread_mutex_lock(&g_vault_lock);
     if (!g_vault) {
@@ -652,10 +795,10 @@ Java_com_jrqsoft_qi_QiEngine_nativeLookupOnly(JNIEnv *env, jobject thiz, jstring
     uint64_t elapsed_us = (now_ns() - t0) / 1000u;
 
     pthread_mutex_unlock(&g_vault_lock);
+    (*env)->ReleaseStringUTFChars(env, prompt, q);
 
     char hdr[64];
     if (hit_kind > 0 && resp_copy) {
-        (*env)->ReleaseStringUTFChars(env, prompt, q);
         qi_audio_emit_sentences(resp_copy, resp_len, seq_op64, QI_AUDIO_FLAG_CACHE_HIT);
         int hlen = snprintf(hdr, sizeof(hdr), "%d|%llu|", hit_kind, (unsigned long long)elapsed_us);
         size_t total = (size_t)hlen + resp_len;
@@ -672,23 +815,6 @@ Java_com_jrqsoft_qi_QiEngine_nativeLookupOnly(JNIEnv *env, jobject thiz, jstring
         }
         free(resp_copy);
         return res;
-    }
-
-    /* Camada 0.5: Coprocessador Matemático C11 (evita alucinação de LLM em contas!) */
-    char math_ans[256];
-    uint64_t tm0 = now_ns();
-    int is_math = qi_math_try_eval(q, math_ans, sizeof(math_ans));
-    uint64_t math_us = (now_ns() - tm0) / 1000u;
-    (*env)->ReleaseStringUTFChars(env, prompt, q);
-
-    if (is_math) {
-        size_t mlen = strlen(math_ans);
-        qi_audio_emit_sentences(math_ans, mlen, seq_op64, QI_AUDIO_FLAG_CACHE_HIT);
-        char out[320];
-        int n = snprintf(out, sizeof(out), "4|%llu|%s", (unsigned long long)math_us, math_ans);
-        if (n > 0) {
-            return new_jstring_utf8(env, out, (size_t)n);
-        }
     }
 
     int hlen = snprintf(hdr, sizeof(hdr), "0|%llu|", (unsigned long long)elapsed_us);
@@ -775,6 +901,7 @@ Java_com_jrqsoft_qi_QiEngine_nativeFindContextHints(JNIEnv *env,
     (*env)->ReleaseStringUTFChars(env, prompt, q);
 
     if (canon_len == 0) return new_jstring_utf8(env, "", 0);
+    unsigned int q_arch_dom = detect_arch_domain(canon_buf, canon_len);
 
     qi_prompt_sig_t qsig;
     qi_prompt_analyze(&g_prompt_tbl, (const uint8_t *)canon_buf, canon_len, &qsig);
@@ -845,10 +972,26 @@ Java_com_jrqsoft_qi_QiEngine_nativeFindContextHints(JNIEnv *env,
 
                         uint64_t p_off = off + sizeof(rh) + wbytes;
                         uint64_t r_off = p_off + rh.prompt_len;
+
+                        /* Guard against ARM64 vs x86_64 mixup in RAG hints */
+                        int domain_ok = 1;
+                        if (q_arch_dom != 0u) {
+                            char pprobe[256];
+                            size_t pplen = rh.prompt_len < (sizeof(pprobe) - 1u)
+                                ? rh.prompt_len : (sizeof(pprobe) - 1u);
+                            if (pread(fd, pprobe, pplen, (off_t)p_off) == (ssize_t)pplen) {
+                                pprobe[pplen] = '\0';
+                                unsigned int r_dom = detect_arch_domain(pprobe, pplen);
+                                if (arch_domains_conflict(q_arch_dom, r_dom)) {
+                                    domain_ok = 0;
+                                }
+                            }
+                        }
+
                         char probe[64];
                         size_t probe_len = rh.response_len < (sizeof(probe) - 1u)
                             ? rh.response_len : (sizeof(probe) - 1u);
-                        if (pread(fd, probe, probe_len, (off_t)r_off) == (ssize_t)probe_len) {
+                        if (domain_ok && pread(fd, probe, probe_len, (off_t)r_off) == (ssize_t)probe_len) {
                             probe[probe_len] = '\0';
                             if (!is_placeholder_response(probe)) {
                                 qi_hint_cand_t cand;
