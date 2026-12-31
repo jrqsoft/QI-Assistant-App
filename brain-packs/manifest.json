@@ -1,7 +1,7 @@
 {
   "version": 1,
   "source": "jrqsoft/QI-Certification",
-  "updated_at": "2026-12-30",
+  "updated_at": "2026-12-31",
   "packs": [
     {
       "id": "kids-stories",
@@ -40,6 +40,15 @@
       "count": 36
     },
     {
+      "id": "arm64-neon",
+      "area": "Engenharia ARM64",
+      "subarea": "NEON Programmer Guide Armv8-A (Limpo)",
+      "description": "25 lições limpas do guia oficial Arm NEON (13.7 KB): 32 registradores 128-bit, LD/ST intercalado, permutação EXT/TRN/ZIP/TBL, matrizes e shifts SSHL/SQSHL/URSHR/SHRN.",
+      "url": "https://raw.githubusercontent.com/jrqsoft/QI-Assistant-App/main/brain-packs/arm64-neon.json",
+      "kids_safe": true,
+      "count": 25
+    },
+    {
       "id": "x86-64-baremetal",
       "area": "Engenharia x86_64",
       "subarea": "Manual AMD64 & x86_64 Bare-Metal",
@@ -47,6 +56,15 @@
       "url": "https://raw.githubusercontent.com/jrqsoft/QI-Assistant-App/main/brain-packs/x86-64-baremetal.json",
       "kids_safe": true,
       "count": 24
+    },
+    {
+      "id": "intel-sdm-vol1",
+      "area": "Engenharia x86_64",
+      "subarea": "Intel 64 & IA-32 SDM Vol. 1 (Limpo)",
+      "description": "62 lições técnicas limpas do Intel SDM Vol. 1 (37 KB, 11x menor): RFLAGS 64-bit, x87 FPU, SSE4.1/4.2, PTEST, PCLMULQDQ, AVX/AVX2/AVX-512, XSAVE, AMX, VMX e CET.",
+      "url": "https://raw.githubusercontent.com/jrqsoft/QI-Assistant-App/main/brain-packs/intel-sdm-vol1.json",
+      "kids_safe": true,
+      "count": 62
     }
   ]
 }
