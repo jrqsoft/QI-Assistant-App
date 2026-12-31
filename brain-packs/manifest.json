@@ -29,6 +29,15 @@
       "url": "https://raw.githubusercontent.com/jrqsoft/QI-Assistant-App/main/brain-packs/dev-qi.json",
       "kids_safe": true,
       "count": 5
+    },
+    {
+      "id": "arm64-cortex",
+      "area": "Engenharia ARM64",
+      "subarea": "Manual AArch64 & Cortex Bare-Metal",
+      "description": "36 lições técnicas certificadas do manual ARM64: registradores X0-X30, AAPCS64, ADD/BIC/UBFX/SDOT/TBL, LDP/STP, PRFM, DMB/DSB/ISB e big.LITTLE.",
+      "url": "https://raw.githubusercontent.com/jrqsoft/QI-Assistant-App/main/brain-packs/arm64-cortex.json",
+      "kids_safe": true,
+      "count": 36
     }
   ]
 }
