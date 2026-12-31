@@ -38,6 +38,15 @@
       "url": "https://raw.githubusercontent.com/jrqsoft/QI-Assistant-App/main/brain-packs/arm64-cortex.json",
       "kids_safe": true,
       "count": 36
+    },
+    {
+      "id": "x86-64-baremetal",
+      "area": "Engenharia x86_64",
+      "subarea": "Manual AMD64 & x86_64 Bare-Metal",
+      "description": "24 lições técnicas certificadas do manual x86_64: RAX-R15, ABI System V, LEA/ANDN/VPSHUFB/AVX2, PUSH/POP, LFENCE/MFENCE, PAUSE, RDTSC e TSO.",
+      "url": "https://raw.githubusercontent.com/jrqsoft/QI-Assistant-App/main/brain-packs/x86-64-baremetal.json",
+      "kids_safe": true,
+      "count": 24
     }
   ]
 }
