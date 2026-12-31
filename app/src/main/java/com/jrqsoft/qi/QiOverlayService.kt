@@ -401,6 +401,13 @@ class QiOverlayService : Service(), QiEngine.Listener {
         val inflater = LayoutInflater.from(this)
         val view = inflater.inflate(R.layout.overlay_panel, null)
 
+        try {
+            val vName = packageManager.getPackageInfo(packageName, 0).versionName ?: ""
+            if (vName.isNotBlank()) {
+                view.findViewById<TextView>(R.id.tv_panel_title)?.text = "QI Assistente v$vName"
+            }
+        } catch (_: Exception) { }
+
         tvPanelQiSize = view.findViewById(R.id.tv_panel_qi_size)
         tvPanelLatency = view.findViewById(R.id.tv_panel_latency)
         pbPanelFlash = view.findViewById(R.id.pb_panel_flash)

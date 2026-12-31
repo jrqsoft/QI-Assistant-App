@@ -133,6 +133,13 @@ class MainActivity : AppCompatActivity(), QiEngine.Listener, QiModelManager.List
         engine.ensureInitialized()
 
         bindViews()
+        try {
+            val vName = packageManager.getPackageInfo(packageName, 0).versionName ?: ""
+            if (vName.isNotBlank()) {
+                findViewById<TextView>(R.id.tv_app_subtitle)?.text =
+                    "v$vName · Simulador ARM64/x86 + Motor C + Base-3 (0 MUL)"
+            }
+        } catch (_: Exception) { }
         setupListeners()
         populateModelList(modelManager.catalog)
         refreshAllUi()

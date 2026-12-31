@@ -30,6 +30,8 @@
 #include "qi_b3_plastic.h"
 #include "qi_base3.h"
 #include "qi_bpe.h"
+#include "qi_c_vm.h"
+#include "qi_cpu_sim.h"
 #include "qi_formula.h"
 #include "qi_gguf2tdb3.h"
 #include "qi_math_eval.h"
@@ -779,8 +781,110 @@ Java_com_jrqsoft_qi_QiEngine_nativeAsk(JNIEnv *env, jobject thiz, jstring prompt
 }
 
 /*
- * Consulta rápida sem poluir staging (ordem determinística v0.2.11):
- *   1º "4|<us>|<resposta>" = Coprocessador Matemático C11 (__int128 + <math.h> + trava div/0)
+ * Camada 0 Silício (v0.2.12):
+ *  - Motor C in-memory (qi_c_vm): executa main.c / printf direto na RAM sem compilador externo
+ *  - Simulador Dual ARM64 + x86_64 com Tabela de Registradores por Ciclo & Leitor de Disassembly (qi_cpu_sim)
+ * Retorna 1 se executou e preencheu `out`, 0 caso contrário.
+ */
+static int qi_looks_like_asm_or_disasm(const char *q, qi_cpu_arch_t *forced_arch, const char **code_start) {
+    if (!q) return 0;
+    const char *p = q;
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r' || *p == '"') p++;
+    *forced_arch = QI_CPU_ARCH_AUTO;
+    *code_start = p;
+
+    /* Explicit prefixes: "simula arm64:", "sim arm64:", "sim x86:", "disasm:", "objdump:" */
+    static const struct { const char *pfx; qi_cpu_arch_t arch; } pfx_map[] = {
+        {"simula arm64:", QI_CPU_ARCH_ARM64}, {"simular arm64:", QI_CPU_ARCH_ARM64},
+        {"sim arm64:",    QI_CPU_ARCH_ARM64}, {"arm64:",         QI_CPU_ARCH_ARM64},
+        {"simula x86_64:", QI_CPU_ARCH_X86_64}, {"simula x86:",  QI_CPU_ARCH_X86_64},
+        {"simular x86:",  QI_CPU_ARCH_X86_64}, {"sim x86:",      QI_CPU_ARCH_X86_64},
+        {"x86_64:",       QI_CPU_ARCH_X86_64}, {"x86:",          QI_CPU_ARCH_X86_64},
+        {"disasm:",       QI_CPU_ARCH_AUTO},   {"desmonta:",     QI_CPU_ARCH_AUTO},
+        {"objdump:",      QI_CPU_ARCH_AUTO},   {"simula:",       QI_CPU_ARCH_AUTO},
+        {"sim:",          QI_CPU_ARCH_AUTO}
+    };
+    for (size_t i = 0; i < sizeof(pfx_map) / sizeof(pfx_map[0]); ++i) {
+        size_t l = strlen(pfx_map[i].pfx);
+        if (strncasecmp(p, pfx_map[i].pfx, l) == 0) {
+            *forced_arch = pfx_map[i].arch;
+            p += l;
+            while (*p == ' ' || *p == '\t' || *p == '\n') p++;
+            *code_start = p;
+            return (*p != '\0');
+        }
+    }
+
+    /* Raw assembly / llvm-objdump auto-detection (strict to avoid colliding with PT-BR questions!) */
+    /* 1) Contains objdump hex address + 8-hex opcode like "e4a4: 93407d49" */
+    const char *colon = strchr(p, ':');
+    if (colon && colon > p && (size_t)(colon - p) <= 16u && strchr(p, '\n') != NULL) {
+        int hex_ok = 1;
+        for (const char *h = p; h < colon; ++h) {
+            if (!((*h >= '0' && *h <= '9') || (*h >= 'a' && *h <= 'f') || (*h >= 'A' && *h <= 'F') || *h == ' ')) {
+                hex_ok = 0; break;
+            }
+        }
+        if (hex_ok && (strstr(p, "add") || strstr(p, "mov") || strstr(p, "sub") ||
+                       strstr(p, "lea") || strstr(p, "sxtw") || strstr(p, "ret"))) {
+            return 1;
+        }
+    }
+
+    /* 2) Starts directly with an assembly mnemonic + comma-separated register operands (e.g. "MOV X1, #7; ADD X0, ...") */
+    static const char *const mnems[] = {
+        "mov ", "add ", "adds ", "sub ", "subs ", "bic ", "eor ", "orr ",
+        "lea ", "andn ", "sxtw ", "push ", "cmp "
+    };
+    for (size_t i = 0; i < sizeof(mnems) / sizeof(mnems[0]); ++i) {
+        size_t l = strlen(mnems[i]);
+        if (strncasecmp(p, mnems[i], l) == 0 && strchr(p, ',') != NULL) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int qi_silicon_try_exec(const char *q, char *out, size_t out_cap) {
+    if (!q || !out || out_cap < 256u) return 0;
+
+    /* 1. In-memory C VM (main.c + printf, zero external compiler!) */
+    const char *p = q;
+    while (*p == ' ' || *p == '\t' || *p == '\n') p++;
+    int explicit_c = (strncasecmp(p, "c:", 2) == 0 || strncasecmp(p, "rodar c:", 8) == 0 ||
+                      strncasecmp(p, "executar c:", 11) == 0 || strncasecmp(p, "main.c:", 7) == 0);
+    if (explicit_c || qi_cvm_looks_like_c(p)) {
+        qi_cvm_result_t res;
+        if (qi_cvm_run(p, &res)) {
+            const char *body = res.stdout_buf[0] ? res.stdout_buf : "(sem saída no stdout)";
+            snprintf(out, out_cap,
+                     "💻 Motor C in-memory (0 compilador · %u passos · exit=%lld):\n%s",
+                     res.steps, (long long)res.exit_code, body);
+        } else {
+            snprintf(out, out_cap, "💻 Sandbox C in-memory: %s", res.error_msg);
+        }
+        return 1;
+    }
+
+    /* 2. Dual ARM64 + x86_64 Register-Cycle Simulator & Reverse Disassembler */
+    qi_cpu_arch_t forced = QI_CPU_ARCH_AUTO;
+    const char *code = NULL;
+    if (qi_looks_like_asm_or_disasm(p, &forced, &code)) {
+        qi_cpu_sim_t sim;
+        qi_cpu_arch_t arch = (forced == QI_CPU_ARCH_AUTO) ? qi_sim_detect_arch(code) : forced;
+        qi_sim_init(&sim, arch);
+        int ran = qi_sim_run(&sim, code);
+        if (ran > 0) {
+            qi_sim_format_table(&sim, out, out_cap);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/*
+ * Consulta rápida sem poluir staging (ordem determinística v0.2.12):
+ *   1º "4|<us>|<resposta>" = Camada 0 Silício: C in-memory (main.c/printf) + Simulador ARM64/x86 + ALU C11
  *   2º "5|<us>|<resposta>" = Fórmula ensinada no Base-3 Flash (.tdb3p) com [[CALC:...]]
  *   3º "4|<us>|<resposta>" = Quarentena de Fórmulas C11 (Ohm/Potência, Triângulo/Áreas, Pitágoras, Resistores...)
  *   4º "1|<us>|<resposta>" = HIT O(1) exato no Flash .tdbl (+ resolve [[CALC:...]] se houver)
@@ -795,7 +899,36 @@ Java_com_jrqsoft_qi_QiEngine_nativeLookupOnly(JNIEnv *env, jobject thiz, jstring
     if (!q) return new_jstring_utf8(env, "0|0|", 4);
     size_t q_len = strlen(q);
 
-    /* Camada 0 (PRIMEIRO): Coprocessador Matemático C11 puro antes do Flash e antes da LLM! */
+    /* Camada 0a: Motor C in-memory (main.c/printf) + Simulador ARM64/x86 com tabela por ciclo */
+    {
+        char *sil_ans = (char *)malloc(4096u);
+        if (sil_ans) {
+            uint64_t ts0 = now_ns();
+            int is_sil = qi_silicon_try_exec(q, sil_ans, 4096u);
+            uint64_t sil_us = (now_ns() - ts0) / 1000u;
+            if (is_sil) {
+                (*env)->ReleaseStringUTFChars(env, prompt, q);
+                size_t slen = strlen(sil_ans);
+                if (slen < 220u) {
+                    qi_audio_emit_sentences(sil_ans, slen, 0, QI_AUDIO_FLAG_CACHE_HIT);
+                }
+                char *out = (char *)malloc(slen + 64u);
+                jstring res;
+                if (out) {
+                    int n = snprintf(out, slen + 64u, "4|%llu|%s", (unsigned long long)sil_us, sil_ans);
+                    res = (n > 0) ? new_jstring_utf8(env, out, (size_t)n) : new_jstring_utf8(env, "0|0|", 4);
+                    free(out);
+                } else {
+                    res = new_jstring_utf8(env, "0|0|", 4);
+                }
+                free(sil_ans);
+                return res;
+            }
+            free(sil_ans);
+        }
+    }
+
+    /* Camada 0b (PRIMEIRO): Coprocessador Matemático C11 puro antes do Flash e antes da LLM! */
     char math_ans[512];
     uint64_t tm0 = now_ns();
     int is_math = qi_math_try_eval(q, math_ans, sizeof(math_ans));

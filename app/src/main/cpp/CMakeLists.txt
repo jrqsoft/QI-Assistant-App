@@ -15,6 +15,8 @@ add_library(qi_jni SHARED
     "${QI_CORE_DIR}/qi_b3_plastic.c"
     "${QI_CORE_DIR}/qi_bpe.c"
     "${QI_CORE_DIR}/qi_gguf2tdb3.c"
+    "${QI_CORE_DIR}/qi_cpu_sim.c"
+    "${QI_CORE_DIR}/qi_c_vm.c"
 )
 
 target_include_directories(qi_jni PRIVATE
