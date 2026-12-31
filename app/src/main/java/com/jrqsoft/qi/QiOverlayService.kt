@@ -661,11 +661,11 @@ class QiOverlayService : Service(), QiEngine.Listener {
                 btnQuarantineTeach?.text = getString(R.string.btn_teach)
                 quarantineBar?.visibility = View.VISIBLE
             }
-            QiAnswerSource.FLASH_HIT, QiAnswerSource.FLASH_CONTEXT_HIT, QiAnswerSource.MATH_ALU -> {
-                tvQuarantineTitle?.text = if (source == QiAnswerSource.MATH_ALU) {
-                    getString(R.string.quarantine_math_title)
-                } else {
-                    getString(R.string.quarantine_hit_title)
+            QiAnswerSource.FLASH_HIT, QiAnswerSource.FLASH_CONTEXT_HIT, QiAnswerSource.MATH_ALU, QiAnswerSource.BASE3_FLASH -> {
+                tvQuarantineTitle?.text = when (source) {
+                    QiAnswerSource.MATH_ALU -> getString(R.string.quarantine_math_title)
+                    QiAnswerSource.BASE3_FLASH -> getString(R.string.quarantine_base3_title)
+                    else -> getString(R.string.quarantine_hit_title)
                 }
                 btnQuarantineCommit?.visibility = View.GONE
                 btnQuarantineTeach?.text = getString(R.string.btn_reteach)
@@ -727,6 +727,12 @@ class QiOverlayService : Service(), QiEngine.Listener {
                         tvPanelLatency?.text = badgeText
                         placeholder.badge?.text = badgeText
                         placeholder.badge?.setTextColor(ContextCompat.getColor(this, R.color.qi_emerald))
+                    }
+                    QiAnswerSource.BASE3_FLASH -> {
+                        val badgeText = getString(R.string.badge_base3_flash, resp.latencyUs)
+                        tvPanelLatency?.text = badgeText
+                        placeholder.badge?.text = badgeText
+                        placeholder.badge?.setTextColor(ContextCompat.getColor(this, R.color.qi_cyan))
                     }
                     QiAnswerSource.LOYAL_STREAM -> {
                         val ms = (resp.latencyUs / 1000L).coerceAtLeast(1L)

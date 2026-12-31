@@ -42,6 +42,7 @@ enum class QiAnswerSource {
     FLASH_HIT,
     FLASH_CONTEXT_HIT,
     MATH_ALU,
+    BASE3_FLASH,
     LOYAL_STREAM,
     QUARANTINE_MISS
 }
@@ -56,9 +57,9 @@ data class QiResponse(
 
 /**
  * Bridge principal do QI (Queiroz Intelligence) no Android:
- *  - Carrega libqi_jni.so (Camada 0 opcode64 + Camada 1 Cofre Flash O(1) + Hook QIAU)
+ *  - Carrega libqi_jni.so (Camada 0 opcode64 + Camada 1 Cofre Flash O(1) + Base-3 .tdb3p + Hook QIAU)
  *  - Recebe frases em tempo real via onNativeAudioChunk() -> Android TTS (pt-BR)
- *  - Suporta Camada 2 local opcional (Loyal 6GB via llama-server SSE em 127.0.0.1:8080)
+ *  - Suporta Camada 2 local opcional (Qwen 2.5 via llama-server SSE em 127.0.0.1:8080)
  */
 class QiEngine private constructor(private val appContext: Context) {
 
@@ -115,6 +116,7 @@ class QiEngine private constructor(private val appContext: Context) {
     external fun nativeInit(vaultDir: String): Boolean
     external fun nativeAsk(prompt: String): String
     external fun nativeLookupOnly(prompt: String): String
+    external fun nativeResolveCalcTags(prompt: String, text: String): String
     external fun nativeStage(prompt: String, answer: String): Boolean
     external fun nativeFindContextHints(prompt: String, maxResults: Int): String
     external fun nativeEmitAudioSentence(sentence: String, flags: Int)
@@ -333,7 +335,7 @@ class QiEngine private constructor(private val appContext: Context) {
                     val code = lookup.substring(0, firstBar)
                     val latencyUs = lookup.substring(firstBar + 1, secondBar).toLongOrNull() ?: 0L
                     val body = lookup.substring(secondBar + 1)
-                    if ((code == "1" || code == "2" || code == "4") && body.isNotEmpty()) {
+                    if ((code == "1" || code == "2" || code == "4" || code == "5") && body.isNotEmpty()) {
                         if (code != "4" && kidsMode && !QiSafety.isSafeForFamily(body)) {
                             val blockedMsg = "🛡️ Conteúdo bloqueado pelo Modo Infantil."
                             mainHandler.post {
@@ -346,6 +348,7 @@ class QiEngine private constructor(private val appContext: Context) {
                         val src = when (code) {
                             "1" -> QiAnswerSource.FLASH_HIT
                             "4" -> QiAnswerSource.MATH_ALU
+                            "5" -> QiAnswerSource.BASE3_FLASH
                             else -> QiAnswerSource.FLASH_CONTEXT_HIT
                         }
                         recordTurn(prompt, body)
@@ -431,12 +434,17 @@ class QiEngine private constructor(private val appContext: Context) {
                     }
                     if (streamed != null && streamed.isNotBlank()) {
                         val elapsedUs = (System.nanoTime() - t0) / 1000L
-                        val safeAnswer = if (QiSafety.isSafeForFamily(streamed)) {
+                        val resolved = if (streamed.contains("[[CALC:")) {
+                            nativeResolveCalcTags(prompt, streamed)
+                        } else {
                             streamed
+                        }
+                        val safeAnswer = if (QiSafety.isSafeForFamily(resolved)) {
+                            resolved
                         } else {
                             "🛡️ Resposta bloqueada pelo filtro de segurança familiar do QI."
                         }
-                        if (safeAnswer == streamed) {
+                        if (safeAnswer == resolved) {
                             nativeStage(prompt, safeAnswer)
                             recordTurn(prompt, safeAnswer)
                         }
@@ -449,7 +457,7 @@ class QiEngine private constructor(private val appContext: Context) {
                                     answer = safeAnswer,
                                     source = QiAnswerSource.LOYAL_STREAM,
                                     latencyUs = elapsedUs,
-                                    awaitingApproval = (safeAnswer == streamed)
+                                    awaitingApproval = (safeAnswer == resolved)
                                 )
                             )
                         }
@@ -522,6 +530,7 @@ class QiEngine private constructor(private val appContext: Context) {
                     "Você é o QI (Queiroz Intelligence), assistente de voz local no Android. " +
                         "Responda em português de forma clara e bem curta (no máximo 3 frases diretas), " +
                         "em texto simples sem tabelas, sem Markdown e sem símbolos como #, *, | ou `. " +
+                        "Se precisar fazer qualquer cálculo numérico, não calcule de cabeça: escreva [[CALC: expressao]] (ex.: [[CALC: sqrt(3^2 + 4^2)]]) para a ALU C11 calcular exatamente. " +
                         "Seja sempre educado e seguro para toda a família."
                 )
                 if (flashHints.isNotEmpty()) {

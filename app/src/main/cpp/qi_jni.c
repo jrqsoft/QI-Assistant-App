@@ -27,6 +27,8 @@
 #include <unistd.h>
 
 #include "qi_audio_hook.h"
+#include "qi_b3_plastic.h"
+#include "qi_formula.h"
 #include "qi_math_eval.h"
 #include "qi_prompt.h"
 #include "qi_tdb.h"
@@ -41,6 +43,8 @@ static jstring         g_utf8_name       = NULL;
 
 static qi_l1_table_t   g_prompt_tbl;
 static qi_vault_t     *g_vault           = NULL;
+static qi_b3p_db_t     g_b3p;
+static int             g_b3p_open        = 0;
 static char            g_vault_dir[512]  = {0};
 static pthread_mutex_t g_vault_lock      = PTHREAD_MUTEX_INITIALIZER;
 
@@ -644,8 +648,19 @@ Java_com_jrqsoft_qi_QiEngine_nativeInit(JNIEnv *env, jobject thiz, jstring vault
         qi_vault_close(g_vault);
         g_vault = NULL;
     }
+    if (g_b3p_open) {
+        qi_b3p_close(&g_b3p);
+        g_b3p_open = 0;
+    }
     snprintf(g_vault_dir, sizeof(g_vault_dir), "%s", dir);
     int rc = qi_vault_open(dir, &g_prompt_tbl, 0, &g_vault);
+
+    /* 2b. Abre o Banco Neural Plástico Base-3 (.tdb3p) no Flash (saltos 3x64-bit) */
+    char b3p_path[640];
+    snprintf(b3p_path, sizeof(b3p_path), "%s/qi_plastic.tdb3p", dir);
+    if (qi_b3p_open(b3p_path, &g_b3p) == 0) {
+        g_b3p_open = 1;
+    }
 
     (*env)->ReleaseStringUTFChars(env, vaultDir, dir);
 
@@ -659,7 +674,7 @@ Java_com_jrqsoft_qi_QiEngine_nativeInit(JNIEnv *env, jobject thiz, jstring vault
 
 /*
  * Retorna: "ESTADO|RESPOSTA"
- *   1 = CERTA (Coprocessador C11 ou HIT exato/contexto no Flash commitado)
+ *   1 = CERTA (Coprocessador C11, Fórmula, Base-3 Flash ou HIT no .tdbl commitado)
  *   3 = MISS (não gravado no Flash — NÃO polui staging com mensagem de placeholder!)
  */
 JNIEXPORT jstring JNICALL
@@ -672,13 +687,14 @@ Java_com_jrqsoft_qi_QiEngine_nativeAsk(JNIEnv *env, jobject thiz, jstring prompt
     }
     size_t q_len = strlen(q);
 
-    /* 0. Coprocessador Matemático C11 PRIMEIRO (determinístico na CPU, antes do Flash!) */
-    char math_ans[256];
-    if (qi_math_try_eval(q, math_ans, sizeof(math_ans))) {
+    /* 0. Coprocessador Matemático C11 + Quarentena de Fórmulas PRIMEIRO */
+    char math_ans[512];
+    if (qi_math_try_eval(q, math_ans, sizeof(math_ans)) ||
+        qi_formula_try_solve(q, math_ans, sizeof(math_ans))) {
         (*env)->ReleaseStringUTFChars(env, prompt, q);
         size_t mlen = strlen(math_ans);
         qi_audio_emit_sentences(math_ans, mlen, 0, QI_AUDIO_FLAG_CACHE_HIT);
-        char out[320];
+        char out[560];
         int n = snprintf(out, sizeof(out), "1|%s", math_ans);
         if (n > 0) {
             return new_jstring_utf8(env, out, (size_t)n);
@@ -708,6 +724,7 @@ Java_com_jrqsoft_qi_QiEngine_nativeAsk(JNIEnv *env, jobject thiz, jstring prompt
     } else {
         /* MISS no Flash: limpa qualquer staging anterior, SEM gravar placeholder como CERTA! */
         qi_vault_discard(g_vault);
+        if (g_b3p_open) qi_b3p_rollback_errada(&g_b3p);
         const char *nova_resp =
             "Ainda não tenho essa resposta gravada no Flash. Toque em 'Ensinar' para me dizer o que responder da próxima vez.";
         state_code = 3;
@@ -749,11 +766,14 @@ Java_com_jrqsoft_qi_QiEngine_nativeAsk(JNIEnv *env, jobject thiz, jstring prompt
 }
 
 /*
- * Consulta rápida sem poluir staging (ordem determinística v0.2.7):
- *   1º "4|<us>|<resposta>" = Coprocessador Matemático C11 (__int128 + <math.h> + guarda div/0)
- *   2º "1|<us>|<resposta>" = HIT O(1) exato no Flash (canônico ou raw) + QIAU
- *   3º "2|<us>|<resposta>" = HIT por contexto/palavras-chave (isolamento ARM64/x86) + QIAU
- *   4º "0|<us>|"           = MISS (segue para Cabeça Pensante Qwen local)
+ * Consulta rápida sem poluir staging (ordem determinística v0.2.8):
+ *   1º "4|<us>|<resposta>" = Coprocessador Matemático C11 (__int128 + <math.h> + trava div/0)
+ *   2º "5|<us>|<resposta>" = Fórmula ensinada no Base-3 Flash (.tdb3p) com [[CALC:...]]
+ *   3º "1|<us>|<resposta>" = HIT O(1) exato no Flash .tdbl (+ resolve [[CALC:...]] se houver)
+ *   4º "2|<us>|<resposta>" = HIT por contexto no Flash .tdbl (isolamento ARM64/x86)
+ *   5º "4|<us>|<resposta>" = Quarentena de Fórmulas C11 embutidas (Pitágoras, Ohm, Círculo...)
+ *   6º "5|<us>|<resposta>" = Generalização Semântica Base-3 Flash (.tdb3p, 0-MUL)
+ *   7º "0|<us>|"           = MISS (segue para Cabeça Pensante Qwen local com protocolo [[CALC]])
  */
 JNIEXPORT jstring JNICALL
 Java_com_jrqsoft_qi_QiEngine_nativeLookupOnly(JNIEnv *env, jobject thiz, jstring prompt) {
@@ -762,8 +782,8 @@ Java_com_jrqsoft_qi_QiEngine_nativeLookupOnly(JNIEnv *env, jobject thiz, jstring
     if (!q) return new_jstring_utf8(env, "0|0|", 4);
     size_t q_len = strlen(q);
 
-    /* Camada 0 (PRIMEIRO): Coprocessador Matemático C11 antes do Flash e antes da LLM! */
-    char math_ans[256];
+    /* Camada 0 (PRIMEIRO): Coprocessador Matemático C11 puro antes do Flash e antes da LLM! */
+    char math_ans[512];
     uint64_t tm0 = now_ns();
     int is_math = qi_math_try_eval(q, math_ans, sizeof(math_ans));
     uint64_t math_us = (now_ns() - tm0) / 1000u;
@@ -772,7 +792,7 @@ Java_com_jrqsoft_qi_QiEngine_nativeLookupOnly(JNIEnv *env, jobject thiz, jstring
         (*env)->ReleaseStringUTFChars(env, prompt, q);
         size_t mlen = strlen(math_ans);
         qi_audio_emit_sentences(math_ans, mlen, 0, QI_AUDIO_FLAG_CACHE_HIT);
-        char out[320];
+        char out[576];
         int n = snprintf(out, sizeof(out), "4|%llu|%s", (unsigned long long)math_us, math_ans);
         if (n > 0) {
             return new_jstring_utf8(env, out, (size_t)n);
@@ -788,6 +808,29 @@ Java_com_jrqsoft_qi_QiEngine_nativeLookupOnly(JNIEnv *env, jobject thiz, jstring
     }
 
     uint64_t t0 = now_ns();
+
+    /* Camada 0.5: Fórmula ensinada no Banco Plástico Base-3 (.tdb3p) com [[CALC:...]] */
+    qi_b3p_result_t b3_res;
+    memset(&b3_res, 0, sizeof(b3_res));
+    int b3_hit = 0;
+    if (g_b3p_open && g_b3p.hdr.record_count > 0) {
+        b3_hit = qi_b3p_query(&g_b3p, q, &b3_res);
+        if (b3_hit && b3_res.calc_executed > 0 && b3_res.answer[0] != '\0') {
+            uint64_t b3_us = (now_ns() - t0) / 1000u;
+            pthread_mutex_unlock(&g_vault_lock);
+            (*env)->ReleaseStringUTFChars(env, prompt, q);
+            size_t blen = strlen(b3_res.answer);
+            qi_audio_emit_sentences(b3_res.answer, blen, 0, QI_AUDIO_FLAG_CACHE_HIT);
+            char out[1100];
+            int n = snprintf(out, sizeof(out), "5|%llu|%s", (unsigned long long)b3_us, b3_res.answer);
+            if (n > 0) {
+                return new_jstring_utf8(env, out, (size_t)n);
+            }
+            return new_jstring_utf8(env, "0|0|", 4);
+        }
+    }
+
+    /* Camada 1: Memória Permanente Flash .tdbl (O(1) exato + contexto isolado) */
     uint64_t seq_op64 = 0;
     char *resp_copy = NULL;
     size_t resp_len = 0;
@@ -795,10 +838,26 @@ Java_com_jrqsoft_qi_QiEngine_nativeLookupOnly(JNIEnv *env, jobject thiz, jstring
     uint64_t elapsed_us = (now_ns() - t0) / 1000u;
 
     pthread_mutex_unlock(&g_vault_lock);
-    (*env)->ReleaseStringUTFChars(env, prompt, q);
 
     char hdr[64];
     if (hit_kind > 0 && resp_copy) {
+        /* Se a lição do Flash contiver [[CALC: ...]], executa na Quarentena ALU C11! */
+        if (strstr(resp_copy, "[[CALC:") != NULL) {
+            qi_var_t vars[QI_FORMULA_MAX_VARS];
+            size_t nv = qi_formula_extract_vars(q, vars, QI_FORMULA_MAX_VARS);
+            char resolved[1024];
+            if (qi_calc_resolve_tags(resp_copy, vars, nv, resolved, sizeof(resolved)) > 0) {
+                size_t rlen = strlen(resolved);
+                char *rcopy = (char *)malloc(rlen + 1u);
+                if (rcopy) {
+                    memcpy(rcopy, resolved, rlen + 1u);
+                    free(resp_copy);
+                    resp_copy = rcopy;
+                    resp_len = rlen;
+                }
+            }
+        }
+        (*env)->ReleaseStringUTFChars(env, prompt, q);
         qi_audio_emit_sentences(resp_copy, resp_len, seq_op64, QI_AUDIO_FLAG_CACHE_HIT);
         int hlen = snprintf(hdr, sizeof(hdr), "%d|%llu|", hit_kind, (unsigned long long)elapsed_us);
         size_t total = (size_t)hlen + resp_len;
@@ -817,11 +876,59 @@ Java_com_jrqsoft_qi_QiEngine_nativeLookupOnly(JNIEnv *env, jobject thiz, jstring
         return res;
     }
 
+    /* Camada 1.5: Quarentena de Fórmulas de Engenharia C11 embutidas (Pitágoras, Ohm, Círculo...) */
+    uint64_t tf0 = now_ns();
+    int is_formula = qi_formula_try_solve(q, math_ans, sizeof(math_ans));
+    uint64_t form_us = (now_ns() - tf0) / 1000u;
+    (*env)->ReleaseStringUTFChars(env, prompt, q);
+
+    if (is_formula) {
+        size_t mlen = strlen(math_ans);
+        qi_audio_emit_sentences(math_ans, mlen, 0, QI_AUDIO_FLAG_CACHE_HIT);
+        char out[576];
+        int n = snprintf(out, sizeof(out), "4|%llu|%s", (unsigned long long)form_us, math_ans);
+        if (n > 0) {
+            return new_jstring_utf8(env, out, (size_t)n);
+        }
+    }
+
+    /* Camada 1.8: Generalização Semântica Base-3 (.tdb3p no Flash, 0-MUL) */
+    if (b3_hit && b3_res.answer[0] != '\0') {
+        size_t blen = strlen(b3_res.answer);
+        qi_audio_emit_sentences(b3_res.answer, blen, 0, QI_AUDIO_FLAG_CACHE_HIT);
+        char out[1100];
+        int n = snprintf(out, sizeof(out), "5|%llu|%s", (unsigned long long)elapsed_us, b3_res.answer);
+        if (n > 0) {
+            return new_jstring_utf8(env, out, (size_t)n);
+        }
+    }
+
     int hlen = snprintf(hdr, sizeof(hdr), "0|%llu|", (unsigned long long)elapsed_us);
     return new_jstring_utf8(env, hdr, (size_t)hlen);
 }
 
-/* Coloca uma resposta real (ex.: Loyal 6GB) na quarentena staging.tdbl sob chave canônica */
+/* Intercepta e executa tags [[CALC: ...]] vindas da Cabeça Pensante (Qwen) na ALU C11 */
+JNIEXPORT jstring JNICALL
+Java_com_jrqsoft_qi_QiEngine_nativeResolveCalcTags(JNIEnv *env, jobject thiz, jstring prompt, jstring text) {
+    (void)thiz;
+    const char *q = (*env)->GetStringUTFChars(env, prompt, NULL);
+    const char *t = (*env)->GetStringUTFChars(env, text, NULL);
+    if (!t) {
+        if (q) (*env)->ReleaseStringUTFChars(env, prompt, q);
+        return new_jstring_utf8(env, "", 0);
+    }
+
+    qi_var_t vars[QI_FORMULA_MAX_VARS];
+    size_t nv = q ? qi_formula_extract_vars(q, vars, QI_FORMULA_MAX_VARS) : 0u;
+    char resolved[2048];
+    qi_calc_resolve_tags(t, vars, nv, resolved, sizeof(resolved));
+
+    if (q) (*env)->ReleaseStringUTFChars(env, prompt, q);
+    (*env)->ReleaseStringUTFChars(env, text, t);
+    return new_jstring_utf8(env, resolved, strlen(resolved));
+}
+
+/* Coloca uma resposta real na quarentena staging.tdbl + .tdb3p.stage sob chave canônica */
 JNIEXPORT jboolean JNICALL
 Java_com_jrqsoft_qi_QiEngine_nativeStage(JNIEnv *env, jobject thiz, jstring prompt, jstring answer) {
     (void)thiz;
@@ -843,6 +950,9 @@ Java_com_jrqsoft_qi_QiEngine_nativeStage(JNIEnv *env, jobject thiz, jstring prom
         qi_vault_discard(g_vault);
         uint32_t pos = 0;
         rc = qi_vault_stage(g_vault, QI_VERDICT_CERTA, 100, key, a, NULL, &pos);
+        if (rc == 0 && g_b3p_open) {
+            qi_b3p_stage(&g_b3p, key, a, 0u);
+        }
     }
     pthread_mutex_unlock(&g_vault_lock);
 
@@ -1093,7 +1203,7 @@ Java_com_jrqsoft_qi_QiEngine_nativeEmitAudioSentence(JNIEnv *env, jobject thiz, 
     (*env)->ReleaseStringUTFChars(env, sentence, s);
 }
 
-/* Usuário tocou em "Sim, gravar" -> Promove da quarentena para o .tdbl definitivo + índice O(1) */
+/* Usuário tocou em "Sim, gravar" -> Promove da quarentena para .tdbl + .tdb3p Base-3 definitivo */
 JNIEXPORT jboolean JNICALL
 Java_com_jrqsoft_qi_QiEngine_nativeCommit(JNIEnv *env, jobject thiz) {
     (void)env;
@@ -1106,11 +1216,14 @@ Java_com_jrqsoft_qi_QiEngine_nativeCommit(JNIEnv *env, jobject thiz) {
 
     uint32_t committed = 0;
     int rc = qi_vault_commit(g_vault, &committed);
+    if (rc == 0 && committed > 0 && g_b3p_open && g_b3p.has_staged) {
+        qi_b3p_commit_certa(&g_b3p);
+    }
     pthread_mutex_unlock(&g_vault_lock);
     return (rc == 0 && committed > 0) ? JNI_TRUE : JNI_FALSE;
 }
 
-/* Usuário tocou em "Não gravar" -> Descarta o rascunho da quarentena */
+/* Usuário tocou em "Não gravar" -> Descarta o rascunho da quarentena (.tdbl + .tdb3p) */
 JNIEXPORT jboolean JNICALL
 Java_com_jrqsoft_qi_QiEngine_nativeDiscard(JNIEnv *env, jobject thiz) {
     (void)env;
@@ -1122,11 +1235,14 @@ Java_com_jrqsoft_qi_QiEngine_nativeDiscard(JNIEnv *env, jobject thiz) {
     }
 
     int rc = qi_vault_discard(g_vault);
+    if (g_b3p_open) {
+        qi_b3p_rollback_errada(&g_b3p);
+    }
     pthread_mutex_unlock(&g_vault_lock);
     return (rc == 0) ? JNI_TRUE : JNI_FALSE;
 }
 
-/* Permite ao usuário comum ensinar a resposta certa e já fazer commit no Flash sob chave canônica */
+/* Permite ao usuário ensinar a resposta certa e já gravar no .tdbl + Banco Base-3 (.tdb3p) */
 JNIEXPORT jboolean JNICALL
 Java_com_jrqsoft_qi_QiEngine_nativeTeachAndCommit(JNIEnv *env, jobject thiz, jstring prompt, jstring answer) {
     (void)thiz;
@@ -1151,6 +1267,11 @@ Java_com_jrqsoft_qi_QiEngine_nativeTeachAndCommit(JNIEnv *env, jobject thiz, jst
         rc = qi_vault_stage(g_vault, QI_VERDICT_CERTA, 100, key, a, NULL, &pos);
         if (rc == 0) {
             rc = qi_vault_commit(g_vault, &committed);
+            if (rc == 0 && committed > 0 && g_b3p_open) {
+                if (qi_b3p_stage(&g_b3p, key, a, 0u) == 0) {
+                    qi_b3p_commit_certa(&g_b3p);
+                }
+            }
         }
     }
     pthread_mutex_unlock(&g_vault_lock);
@@ -1419,6 +1540,10 @@ Java_com_jrqsoft_qi_QiEngine_nativeClose(JNIEnv *env, jobject thiz) {
     if (g_vault) {
         qi_vault_close(g_vault);
         g_vault = NULL;
+    }
+    if (g_b3p_open) {
+        qi_b3p_close(&g_b3p);
+        g_b3p_open = 0;
     }
     if (g_engine_obj) {
         (*env)->DeleteGlobalRef(env, g_engine_obj);
