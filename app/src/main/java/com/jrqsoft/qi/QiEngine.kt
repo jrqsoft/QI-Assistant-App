@@ -106,6 +106,9 @@ class QiEngine private constructor(private val appContext: Context) {
     @Volatile
     private var activeConnection: HttpURLConnection? = null
 
+    @Volatile
+    private var activeBase3DeltaCallback: ((String) -> Unit)? = null
+
     private val cancelGenerationFlag = AtomicBoolean(false)
 
     private data class Turn(val prompt: String, val answer: String)
@@ -117,6 +120,12 @@ class QiEngine private constructor(private val appContext: Context) {
     external fun nativeAsk(prompt: String): String
     external fun nativeLookupOnly(prompt: String): String
     external fun nativeResolveCalcTags(prompt: String, text: String): String
+    external fun nativeConvertGgufToTdb3(ggufPath: String, tdb3Path: String): String
+    external fun nativeLoadBase3Model(tdb3Path: String, maxSeq: Int, threads: Int): Boolean
+    external fun nativeUnloadBase3Model()
+    external fun nativeIsBase3Loaded(): Boolean
+    external fun nativeCancelBase3Gen()
+    external fun nativeGenerateBase3(systemPrompt: String, userPrompt: String, maxTokens: Int): String
     external fun nativeStage(prompt: String, answer: String): Boolean
     external fun nativeFindContextHints(prompt: String, maxResults: Int): String
     external fun nativeEmitAudioSentence(sentence: String, flags: Int)
@@ -127,6 +136,12 @@ class QiEngine private constructor(private val appContext: Context) {
     external fun nativeGetMemoryStats(): LongArray
     external fun nativeExportVaultJson(outPath: String, area: String, subarea: String, auditor: String): Int
     external fun nativeClose()
+
+    @Keep
+    fun onNativeBase3Delta(partialText: String) {
+        val cb = activeBase3DeltaCallback ?: return
+        mainHandler.post { cb(partialText) }
+    }
 
     private fun recordTurn(prompt: String, answer: String) {
         val cleanA = QiSafety.stripCertStampForSpeech(answer).take(260)
@@ -157,6 +172,10 @@ class QiEngine private constructor(private val appContext: Context) {
 
     fun cancelActiveGeneration() {
         cancelGenerationFlag.set(true)
+        try {
+            nativeCancelBase3Gen()
+        } catch (_: Exception) {
+        }
         try {
             activeConnection?.disconnect()
         } catch (_: Exception) {
@@ -389,9 +408,80 @@ class QiEngine private constructor(private val appContext: Context) {
                     return@execute
                 }
 
-                // 2. Se MISS e modelo neural estiver CARREGADO (ou servidor local habilitado), consulta Camada 2
+                // 2. Se MISS e modelo neural estiver CARREGADO (Base-3 C11 Nativo ou GGUF local), consulta Camada 2
                 val modelMgr = QiModelManager.getInstance(appContext)
-                if (modelMgr.isModelLoaded() || QiPrefs.isLoyalEnabled(appContext)) {
+                if (nativeIsBase3Loaded()) {
+                    cancelGenerationFlag.set(false)
+                    val useBridge = QiPrefs.isFlashBridgeEnabled(appContext)
+                    val flashHints = if (useBridge) {
+                        sanitizeFlashHints(nativeFindContextHints(prompt, 2))
+                    } else ""
+
+                    val sysPrompt = buildString {
+                        append(
+                            "Você é o QI, assistente local em português rodando no motor Base-3 C11. " +
+                                "Responda em português de forma clara e bem curta (no máximo 2 frases), sem Markdown. " +
+                                "Para cálculos use [[CALC: expressao]]."
+                        )
+                        if (flashHints.isNotEmpty()) {
+                            append("\nMemória Flash confirmada:\n")
+                            append(flashHints.take(500))
+                        }
+                    }
+
+                    mainHandler.post { onStreamDelta("🧬 QI-Base3-LLM C11 (0 MUL) pensando...") }
+                    val t0 = System.nanoTime()
+                    activeBase3DeltaCallback = onStreamDelta
+                    val rawGen = try {
+                        nativeGenerateBase3(sysPrompt, prompt, 96)
+                    } finally {
+                        activeBase3DeltaCallback = null
+                    }
+                    val elapsedUs = (System.nanoTime() - t0) / 1000L
+                    val trimmed = rawGen.trim()
+                    if (cancelGenerationFlag.get()) {
+                        val msg = if (trimmed.isNotEmpty()) "$trimmed\n\n(Geração interrompida)" else "(Geração interrompida pelo usuário)"
+                        val st = readStatusSync()
+                        mainHandler.post {
+                            notifyStatus(st)
+                            onComplete(
+                                QiResponse(prompt, msg, QiAnswerSource.LOYAL_STREAM, elapsedUs, trimmed.isNotEmpty())
+                            )
+                        }
+                        if (trimmed.isNotEmpty()) nativeStage(prompt, trimmed)
+                        return@execute
+                    }
+                    if (trimmed.isNotEmpty()) {
+                        val resolved = if (trimmed.contains("[[CALC:")) {
+                            nativeResolveCalcTags(prompt, trimmed)
+                        } else {
+                            trimmed
+                        }
+                        val safeAnswer = if (QiSafety.isSafeForFamily(resolved)) {
+                            resolved
+                        } else {
+                            "🛡️ Resposta bloqueada pelo filtro de segurança familiar do QI."
+                        }
+                        if (safeAnswer == resolved) {
+                            nativeStage(prompt, safeAnswer)
+                            recordTurn(prompt, safeAnswer)
+                        }
+                        val st = readStatusSync()
+                        mainHandler.post {
+                            notifyStatus(st)
+                            onComplete(
+                                QiResponse(
+                                    prompt = prompt,
+                                    answer = safeAnswer,
+                                    source = QiAnswerSource.LOYAL_STREAM,
+                                    latencyUs = elapsedUs,
+                                    awaitingApproval = (safeAnswer == resolved)
+                                )
+                            )
+                        }
+                        return@execute
+                    }
+                } else if (modelMgr.isModelLoaded() || QiPrefs.isLoyalEnabled(appContext)) {
                     val loyalUrl = if (modelMgr.isModelLoaded()) {
                         QiModelManager.LOCAL_SERVER_URL
                     } else {

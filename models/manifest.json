@@ -1,29 +1,44 @@
 {
-  "version": 2,
-  "updated_at": "2026-12-30",
+  "version": 3,
+  "updated_at": "2026-12-31",
   "models": [
     {
+      "id": "qi-base3-0.5b",
+      "name": "🧬 QI Base-3 0.5B Nativo (Recomendado · Motor C11 · 0 MUL)",
+      "description": "Motor nativo QI-Base3-LLM (3³ = 27 níveis balanceados, 0 MUL / 0 float no kernel ARM64, Flash-as-RAM .tdb3 sem llama-server). Converte automaticamente no aparelho em 1 toque.",
+      "filename": "qwen2.5-0.5b-instruct-q4_k_m.gguf",
+      "url": "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_k_m.gguf",
+      "size_bytes": 491400032,
+      "min_ram_gb": 3,
+      "ctx_size": 1024,
+      "is_loyal": false,
+      "use_base3": true,
+      "recommended": true
+    },
+    {
+      "id": "qi-base3-1.5b",
+      "name": "🧬 QI Base-3 1.5B Nativo (Motor C11 · 0 MUL · Reaproveita Qwen 1.5B)",
+      "description": "Roda os pesos do Qwen 2.5 1.5B convertidos para Base-3 3³ (.tdb3) direto no motor C11 sem llama-server. Se você já baixou o Qwen 1.5B, não precisa baixar de novo!",
+      "filename": "qwen2.5-1.5b-instruct-q4_k_m.gguf",
+      "url": "https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/main/qwen2.5-1.5b-instruct-q4_k_m.gguf",
+      "size_bytes": 1117320736,
+      "min_ram_gb": 4,
+      "ctx_size": 1024,
+      "is_loyal": false,
+      "use_base3": true,
+      "recommended": false
+    },
+    {
       "id": "qwen2.5-1.5b",
-      "name": "Qwen 2.5 1.5B Instruct (Recomendado · Liso PT-BR)",
-      "description": "Modelo padrão recomendado do QI no celular (1,04 GiB). Roda liso em tempo real em celulares de 4 GB+ RAM com aceleração ARM64 dotprod.",
+      "name": "Qwen 2.5 1.5B Instruct (GGUF · Liso PT-BR)",
+      "description": "Motor GGUF clássico (1,04 GiB) com aceleração ARM64 dotprod para comparar lado a lado com o motor nativo Base-3.",
       "filename": "qwen2.5-1.5b-instruct-q4_k_m.gguf",
       "url": "https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/main/qwen2.5-1.5b-instruct-q4_k_m.gguf",
       "size_bytes": 1117320736,
       "min_ram_gb": 4,
       "ctx_size": 2048,
       "is_loyal": false,
-      "recommended": true
-    },
-    {
-      "id": "qwen2.5-0.5b",
-      "name": "Qwen 2.5 0.5B Ultra-Leve (Celulares 3 GB RAM)",
-      "description": "Super leve (469 MiB) para baixar em segundos e rodar em tempo real até em celulares mais simples.",
-      "filename": "qwen2.5-0.5b-instruct-q4_k_m.gguf",
-      "url": "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_k_m.gguf",
-      "size_bytes": 491400032,
-      "min_ram_gb": 3,
-      "ctx_size": 2048,
-      "is_loyal": false,
+      "use_base3": false,
       "recommended": false
     }
   ]

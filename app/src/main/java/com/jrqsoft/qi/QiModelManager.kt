@@ -25,7 +25,8 @@ data class QiModelSpec(
     val minRamGb: Int,
     val ctxSize: Int,
     val isLoyal: Boolean,
-    val recommended: Boolean
+    val recommended: Boolean,
+    val useBase3: Boolean = false
 )
 
 enum class ModelRuntimeState {
@@ -48,8 +49,7 @@ data class ModelDownloadProgress(
  * Gerenciador do Motor Neural Local (Camada 2):
  *  - Busca catálogo de modelos direto do repositório GitHub (`models/manifest.json`)
  *  - Faz download resumível com barra de progresso (`Range: bytes=...`)
- *  - Carrega e Descarrega o binário embutido `libqi_llama_server.so` (Loyal 6GB patcheado
- *    com QI_FLASH_STREAM=1 + teto adaptativo 1/8 RAM anti-LMK) com 1 toque — ZERO Termux!
+ *  - Suporta tanto o Motor Nativo QI-Base3-LLM (.tdb3, 0 MUL, Flash-as-RAM) quanto GGUF via llama-server.
  */
 class QiModelManager private constructor(private val appContext: Context) {
 
@@ -120,11 +120,19 @@ class QiModelManager private constructor(private val appContext: Context) {
 
     fun modelFile(spec: QiModelSpec): File = File(modelsDir(), spec.filename)
 
+    fun tdb3File(spec: QiModelSpec): File =
+        File(modelsDir(), spec.filename.removeSuffix(".gguf") + ".tdb3")
+
     fun partialFile(spec: QiModelSpec): File = File(modelsDir(), "${spec.filename}.part")
 
     fun isDownloaded(spec: QiModelSpec): Boolean {
         val f = modelFile(spec)
-        return f.exists() && f.length() > 1_000_000L
+        if (f.exists() && f.length() > 1_000_000L) return true
+        if (spec.useBase3) {
+            val t = tdb3File(spec)
+            if (t.exists() && t.length() > 1_000_000L) return true
+        }
+        return false
     }
 
     fun isServerBinaryBundled(): Boolean {
@@ -135,8 +143,15 @@ class QiModelManager private constructor(private val appContext: Context) {
     fun serverBinaryFile(): File =
         File(appContext.applicationInfo.nativeLibraryDir, "libqi_llama_server.so")
 
-    fun isModelLoaded(): Boolean =
-        runtimeState == ModelRuntimeState.LOADED && serverProcess?.isAlive == true
+    fun isModelLoaded(): Boolean {
+        if (runtimeState != ModelRuntimeState.LOADED) return false
+        if (serverProcess?.isAlive == true) return true
+        return try {
+            QiEngine.getInstance(appContext).nativeIsBase3Loaded()
+        } catch (_: Exception) {
+            false
+        }
+    }
 
     fun fetchCatalogFromRepo(onDone: ((List<QiModelSpec>, Boolean) -> Unit)? = null) {
         ioExecutor.execute {
@@ -188,7 +203,8 @@ class QiModelManager private constructor(private val appContext: Context) {
                     minRamGb = o.optInt("min_ram_gb", 4),
                     ctxSize = o.optInt("ctx_size", 2048),
                     isLoyal = o.optBoolean("is_loyal", false),
-                    recommended = o.optBoolean("recommended", false)
+                    recommended = o.optBoolean("recommended", false),
+                    useBase3 = o.optBoolean("use_base3", false)
                 )
             )
         }
@@ -288,12 +304,15 @@ class QiModelManager private constructor(private val appContext: Context) {
         }
         val a = modelFile(spec).let { !it.exists() || it.delete() }
         val b = partialFile(spec).let { !it.exists() || it.delete() }
-        return a && b
+        val c = tdb3File(spec).let { !it.exists() || it.delete() }
+        return a && b && c
     }
 
     /**
-     * Carrega o modelo selecionado executando o `libqi_llama_server.so` embutido no APK
-     * com QI_FLASH_STREAM=1 + teto adaptativo 1/8 RAM anti-LMK.
+     * Carrega o modelo selecionado:
+     *  - Se `spec.useBase3 == true`: converte GGUF -> .tdb3 (se ainda não existir) e abre direto
+     *    no motor nativo QI-Base3-LLM C11 (0 MUL / 0 float, Flash-as-RAM, sem llama-server!).
+     *  - Caso contrário: executa o binário embutido `libqi_llama_server.so` em 127.0.0.1:8080.
      */
     fun loadModel(spec: QiModelSpec) {
         if (QiPrefs.isKidsModeEnabled(appContext)) {
@@ -305,6 +324,71 @@ class QiModelManager private constructor(private val appContext: Context) {
             return
         }
         val file = modelFile(spec)
+        val tdb3 = tdb3File(spec)
+        if (spec.useBase3) {
+            if (!tdb3.exists() && !file.exists()) {
+                updateRuntime(ModelRuntimeState.ERROR, null, "Baixe o modelo ${spec.name} primeiro.")
+                return
+            }
+            unloadModelInternal(notify = false)
+            QiPrefs.setSelectedModelId(appContext, spec.id)
+            updateRuntime(ModelRuntimeState.LOADING, spec, "🧬 Preparando Motor Base-3 C11 (${spec.name})...")
+
+            ioExecutor.execute {
+                try {
+                    val engine = QiEngine.getInstance(appContext)
+                    if (!tdb3.exists() || tdb3.length() < 1_000_000L) {
+                        updateRuntime(
+                            ModelRuntimeState.LOADING,
+                            spec,
+                            "🧬 Convertendo GGUF → Base-3 3³ (.tdb3) no Flash... aguarde (~30s)"
+                        )
+                        val tmpOut = File(modelsDir(), tdb3.name + ".tmp")
+                        if (tmpOut.exists()) tmpOut.delete()
+                        val res = engine.nativeConvertGgufToTdb3(file.absolutePath, tmpOut.absolutePath)
+                        if (res != "OK") {
+                            tmpOut.delete()
+                            throw IllegalStateException("Falha na conversão Base-3: $res")
+                        }
+                        if (tdb3.exists()) tdb3.delete()
+                        if (!tmpOut.renameTo(tdb3)) {
+                            throw IllegalStateException("Não foi possível renomear .tdb3 final")
+                        }
+                    }
+
+                    updateRuntime(
+                        ModelRuntimeState.LOADING,
+                        spec,
+                        "🧬 Mapeando .tdb3 em Flash-as-RAM (0 MUL)..."
+                    )
+                    val threads = (Runtime.getRuntime().availableProcessors() / 2).coerceIn(2, 4)
+                    val ctx = spec.ctxSize.coerceIn(512, 1024)
+                    val loaded = engine.nativeLoadBase3Model(tdb3.absolutePath, ctx, threads)
+                    if (!loaded) {
+                        throw IllegalStateException("Não foi possível abrir ${tdb3.name} no motor Base-3 C11")
+                    }
+
+                    activeRamCeilingMb = QiPrefs.getRamCeilingMb(appContext)
+                    QiPrefs.setLoyalEnabled(appContext, false)
+                    val mb = tdb3.length() / (1024L * 1024L)
+                    updateRuntime(
+                        ModelRuntimeState.LOADED,
+                        spec,
+                        "🟢 🧬 Base-3 C11 Nativo ativo (${mb} MiB .tdb3 · 0 MUL · ${threads}T)"
+                    )
+                } catch (e: Exception) {
+                    Log.e(TAG, "Failed to load Base-3 model", e)
+                    unloadModelInternal(notify = false)
+                    updateRuntime(
+                        ModelRuntimeState.ERROR,
+                        null,
+                        "Erro Base-3: ${e.message}"
+                    )
+                }
+            }
+            return
+        }
+
         if (!file.exists()) {
             updateRuntime(ModelRuntimeState.ERROR, null, "Baixe o modelo ${spec.name} primeiro.")
             return
@@ -441,6 +525,10 @@ class QiModelManager private constructor(private val appContext: Context) {
     }
 
     private fun unloadModelInternal(notify: Boolean) {
+        try {
+            QiEngine.getInstance(appContext).nativeUnloadBase3Model()
+        } catch (_: Exception) {
+        }
         val p = serverProcess
         serverProcess = null
         activeRamCeilingMb = null
@@ -494,28 +582,43 @@ class QiModelManager private constructor(private val appContext: Context) {
 
     private fun defaultFallbackCatalog(): List<QiModelSpec> = listOf(
         QiModelSpec(
+            id = "qi-base3-0.5b",
+            name = "🧬 QI Base-3 0.5B Nativo (Recomendado · Motor C11 · 0 MUL)",
+            description = "Motor nativo QI-Base3-LLM (3³ = 27 níveis balanceados, 0 MUL / 0 float no kernel ARM64, Flash-as-RAM .tdb3 sem llama-server).",
+            filename = "qwen2.5-0.5b-instruct-q4_k_m.gguf",
+            url = "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_k_m.gguf",
+            sizeBytes = 491400032L,
+            minRamGb = 3,
+            ctxSize = 1024,
+            isLoyal = false,
+            recommended = true,
+            useBase3 = true
+        ),
+        QiModelSpec(
+            id = "qi-base3-1.5b",
+            name = "🧬 QI Base-3 1.5B Nativo (Motor C11 · 0 MUL · Reaproveita Qwen 1.5B)",
+            description = "Roda os pesos do Qwen 2.5 1.5B convertidos para Base-3 3³ (.tdb3) direto no motor C11 sem llama-server.",
+            filename = "qwen2.5-1.5b-instruct-q4_k_m.gguf",
+            url = "https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/main/qwen2.5-1.5b-instruct-q4_k_m.gguf",
+            sizeBytes = 1117320736L,
+            minRamGb = 4,
+            ctxSize = 1024,
+            isLoyal = false,
+            recommended = false,
+            useBase3 = true
+        ),
+        QiModelSpec(
             id = "qwen2.5-1.5b",
-            name = "Qwen 2.5 1.5B Instruct (Recomendado · Liso PT-BR)",
-            description = "Modelo padrão recomendado do QI no celular (1,04 GiB). Roda liso em tempo real em celulares de 4 GB+ RAM.",
+            name = "Qwen 2.5 1.5B Instruct (GGUF · Liso PT-BR)",
+            description = "Motor GGUF clássico (1,04 GiB) com aceleração ARM64 dotprod para comparar lado a lado com o motor Base-3.",
             filename = "qwen2.5-1.5b-instruct-q4_k_m.gguf",
             url = "https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/main/qwen2.5-1.5b-instruct-q4_k_m.gguf",
             sizeBytes = 1117320736L,
             minRamGb = 4,
             ctxSize = 2048,
             isLoyal = false,
-            recommended = true
-        ),
-        QiModelSpec(
-            id = "qwen2.5-0.5b",
-            name = "Qwen 2.5 0.5B Ultra-Leve (Celulares 3 GB RAM)",
-            description = "Super leve (469 MiB) para baixar em segundos e rodar em tempo real até em celulares mais simples.",
-            filename = "qwen2.5-0.5b-instruct-q4_k_m.gguf",
-            url = "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_k_m.gguf",
-            sizeBytes = 491400032L,
-            minRamGb = 3,
-            ctxSize = 2048,
-            isLoyal = false,
-            recommended = false
+            recommended = false,
+            useBase3 = false
         )
     )
 }

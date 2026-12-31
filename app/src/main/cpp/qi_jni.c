@@ -28,7 +28,10 @@
 
 #include "qi_audio_hook.h"
 #include "qi_b3_plastic.h"
+#include "qi_base3.h"
+#include "qi_bpe.h"
 #include "qi_formula.h"
+#include "qi_gguf2tdb3.h"
 #include "qi_math_eval.h"
 #include "qi_prompt.h"
 #include "qi_tdb.h"
@@ -37,6 +40,7 @@
 static JavaVM         *g_jvm             = NULL;
 static jobject         g_engine_obj      = NULL;
 static jmethodID       g_on_audio_method = NULL;
+static jmethodID       g_on_b3_delta_mid = NULL;
 static jclass          g_string_cls      = NULL;
 static jmethodID       g_string_ctor     = NULL;
 static jstring         g_utf8_name       = NULL;
@@ -47,6 +51,14 @@ static qi_b3p_db_t     g_b3p;
 static int             g_b3p_open        = 0;
 static char            g_vault_dir[512]  = {0};
 static pthread_mutex_t g_vault_lock      = PTHREAD_MUTEX_INITIALIZER;
+
+/* Native QI-Base3-LLM (.tdb3 Flash-as-RAM + C11 BPE) runtime */
+static pthread_mutex_t g_b3_lock         = PTHREAD_MUTEX_INITIALIZER;
+static qi_b3_model_t   g_b3_model;
+static qi_bpe_t        g_b3_tok;
+static qi_b3_state_t   g_b3_state;
+static int             g_b3_loaded       = 0;
+static volatile int    g_b3_cancel       = 0;
 
 static const char *const kOfflinePlaceholderPrefix =
     "Ainda não tenho essa resposta gravada no Flash.";
@@ -618,6 +630,7 @@ Java_com_jrqsoft_qi_QiEngine_nativeInit(JNIEnv *env, jobject thiz, jstring vault
 
     jclass cls = (*env)->GetObjectClass(env, thiz);
     g_on_audio_method = (*env)->GetMethodID(env, cls, "onNativeAudioChunk", "(Ljava/lang/String;I)V");
+    g_on_b3_delta_mid = (*env)->GetMethodID(env, cls, "onNativeBase3Delta", "(Ljava/lang/String;)V");
     (*env)->DeleteLocalRef(env, cls);
 
     if (!g_string_cls) {
@@ -1532,9 +1545,220 @@ Java_com_jrqsoft_qi_QiEngine_nativeExportVaultJson(JNIEnv *env,
     return (jint)exported;
 }
 
+static void unload_base3_locked(void) {
+    if (g_b3_loaded) {
+        qi_b3_state_free(&g_b3_state);
+        qi_bpe_free(&g_b3_tok);
+        qi_b3_model_close(&g_b3_model);
+        g_b3_loaded = 0;
+    }
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_jrqsoft_qi_QiEngine_nativeConvertGgufToTdb3(JNIEnv *env,
+                                                     jobject thiz,
+                                                     jstring ggufPath,
+                                                     jstring tdb3Path) {
+    (void)thiz;
+    const char *in_p = (*env)->GetStringUTFChars(env, ggufPath, NULL);
+    const char *out_p = (*env)->GetStringUTFChars(env, tdb3Path, NULL);
+    if (!in_p || !out_p) {
+        if (in_p) (*env)->ReleaseStringUTFChars(env, ggufPath, in_p);
+        if (out_p) (*env)->ReleaseStringUTFChars(env, tdb3Path, out_p);
+        return new_jstring_utf8(env, "ERR:Invalid path", 16);
+    }
+
+    char err[256];
+    err[0] = '\0';
+    int rc = qi_gguf_to_tdb3(in_p, out_p, NULL, NULL, err, sizeof(err));
+
+    (*env)->ReleaseStringUTFChars(env, ggufPath, in_p);
+    (*env)->ReleaseStringUTFChars(env, tdb3Path, out_p);
+
+    if (rc == 0) {
+        return new_jstring_utf8(env, "OK", 2);
+    }
+    char out[300];
+    int n = snprintf(out, sizeof(out), "ERR:%s (rc=%d)", err[0] ? err : "Conversion failed", rc);
+    return new_jstring_utf8(env, out, (size_t)(n > 0 ? n : 4));
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_jrqsoft_qi_QiEngine_nativeLoadBase3Model(JNIEnv *env,
+                                                  jobject thiz,
+                                                  jstring tdb3Path,
+                                                  jint maxSeq,
+                                                  jint threads) {
+    (void)thiz;
+    const char *p = (*env)->GetStringUTFChars(env, tdb3Path, NULL);
+    if (!p) return JNI_FALSE;
+
+    pthread_mutex_lock(&g_b3_lock);
+    unload_base3_locked();
+
+    uint32_t mseq = (maxSeq > 64) ? (uint32_t)maxSeq : 1024u;
+    uint32_t nthr = (threads > 0) ? (uint32_t)threads : 4u;
+
+    int ok = 0;
+    if (qi_b3_model_open(p, &g_b3_model) == 0) {
+        if (qi_bpe_load_from_model(&g_b3_tok, &g_b3_model) == 0) {
+            if (qi_b3_state_init(&g_b3_state, &g_b3_model, mseq, nthr) == 0) {
+                g_b3_loaded = 1;
+                ok = 1;
+            } else {
+                qi_bpe_free(&g_b3_tok);
+                qi_b3_model_close(&g_b3_model);
+            }
+        } else {
+            qi_b3_model_close(&g_b3_model);
+        }
+    }
+    pthread_mutex_unlock(&g_b3_lock);
+    (*env)->ReleaseStringUTFChars(env, tdb3Path, p);
+    return ok ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT void JNICALL
+Java_com_jrqsoft_qi_QiEngine_nativeUnloadBase3Model(JNIEnv *env, jobject thiz) {
+    (void)env;
+    (void)thiz;
+    g_b3_cancel = 1;
+    pthread_mutex_lock(&g_b3_lock);
+    unload_base3_locked();
+    pthread_mutex_unlock(&g_b3_lock);
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_jrqsoft_qi_QiEngine_nativeIsBase3Loaded(JNIEnv *env, jobject thiz) {
+    (void)env;
+    (void)thiz;
+    return g_b3_loaded ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT void JNICALL
+Java_com_jrqsoft_qi_QiEngine_nativeCancelBase3Gen(JNIEnv *env, jobject thiz) {
+    (void)env;
+    (void)thiz;
+    g_b3_cancel = 1;
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_jrqsoft_qi_QiEngine_nativeGenerateBase3(JNIEnv *env,
+                                                 jobject thiz,
+                                                 jstring systemPrompt,
+                                                 jstring userPrompt,
+                                                 jint maxTokens) {
+    (void)thiz;
+    const char *sys = systemPrompt ? (*env)->GetStringUTFChars(env, systemPrompt, NULL) : NULL;
+    const char *usr = userPrompt   ? (*env)->GetStringUTFChars(env, userPrompt, NULL)   : NULL;
+    if (!usr) {
+        if (sys) (*env)->ReleaseStringUTFChars(env, systemPrompt, sys);
+        return new_jstring_utf8(env, "", 0);
+    }
+
+    g_b3_cancel = 0;
+    pthread_mutex_lock(&g_b3_lock);
+    if (!g_b3_loaded) {
+        pthread_mutex_unlock(&g_b3_lock);
+        if (sys) (*env)->ReleaseStringUTFChars(env, systemPrompt, sys);
+        (*env)->ReleaseStringUTFChars(env, userPrompt, usr);
+        return new_jstring_utf8(env, "", 0);
+    }
+
+    uint32_t max_new = (maxTokens > 8 && maxTokens <= 256) ? (uint32_t)maxTokens : 96u;
+    uint32_t prompt_ids[512];
+    size_t n_prompt = qi_bpe_encode_chatml(&g_b3_tok, sys ? sys : "", usr, prompt_ids, 512u);
+
+    if (sys) (*env)->ReleaseStringUTFChars(env, systemPrompt, sys);
+    (*env)->ReleaseStringUTFChars(env, userPrompt, usr);
+
+    if (n_prompt == 0u || n_prompt + 4u >= g_b3_state.max_seq_len) {
+        pthread_mutex_unlock(&g_b3_lock);
+        return new_jstring_utf8(env, "", 0);
+    }
+
+    /* Fast prefill (skip LM head on all tokens except the last prompt token!) */
+    for (size_t i = 0; i + 1u < n_prompt && !g_b3_cancel; ++i) {
+        (void)qi_b3_forward_token_opts(&g_b3_model, &g_b3_state, prompt_ids[i], (uint32_t)i, 0);
+    }
+    if (g_b3_cancel) {
+        pthread_mutex_unlock(&g_b3_lock);
+        return new_jstring_utf8(env, "", 0);
+    }
+    (void)qi_b3_forward_token_opts(&g_b3_model, &g_b3_state,
+                                   prompt_ids[n_prompt - 1u], (uint32_t)(n_prompt - 1u), 1);
+
+    uint32_t recent[64];
+    size_t n_recent = 0;
+    uint32_t next_tok = qi_b3_sample_greedy_penalized(
+        g_b3_state.logits, g_b3_model.hdr.vocab_size, recent, n_recent, 1.15f);
+
+    char out_buf[4096];
+    size_t out_len = 0;
+    out_buf[0] = '\0';
+
+    char sent_buf[512];
+    size_t sent_len = 0;
+
+    for (uint32_t gen = 0; gen < max_new && !g_b3_cancel; ++gen) {
+        if (next_tok == g_b3_tok.eos_id ||
+            (g_b3_tok.im_end_id > 0u && next_tok == g_b3_tok.im_end_id)) {
+            break;
+        }
+        const char *piece = NULL;
+        size_t plen = qi_bpe_decode_piece(&g_b3_tok, next_tok, &piece);
+        if (plen > 0u && out_len + plen + 1u < sizeof(out_buf)) {
+            memcpy(out_buf + out_len, piece, plen);
+            out_len += plen;
+            out_buf[out_len] = '\0';
+
+            if (g_engine_obj && g_on_b3_delta_mid) {
+                jstring jpartial = new_jstring_utf8(env, out_buf, out_len);
+                if (jpartial) {
+                    (*env)->CallVoidMethod(env, g_engine_obj, g_on_b3_delta_mid, jpartial);
+                    (*env)->DeleteLocalRef(env, jpartial);
+                }
+            }
+
+            /* Sentence-level QIAU real-time voice hook */
+            if (sent_len + plen + 1u < sizeof(sent_buf)) {
+                memcpy(sent_buf + sent_len, piece, plen);
+                sent_len += plen;
+                sent_buf[sent_len] = '\0';
+                char last_c = sent_buf[sent_len - 1u];
+                if (last_c == '.' || last_c == '!' || last_c == '?' || last_c == '\n') {
+                    qi_audio_emit(sent_buf, sent_len, 0, 0, QI_AUDIO_FLAG_SENTENCE);
+                    sent_len = 0;
+                }
+            }
+        }
+
+        if (n_recent < 64u) recent[n_recent++] = next_tok;
+        else { memmove(recent, recent + 1, 63u * sizeof(uint32_t)); recent[63] = next_tok; }
+
+        uint32_t pos = (uint32_t)(n_prompt + gen);
+        if (pos + 1u >= g_b3_state.max_seq_len) break;
+        (void)qi_b3_forward_token_opts(&g_b3_model, &g_b3_state, next_tok, pos, 1);
+        next_tok = qi_b3_sample_greedy_penalized(
+            g_b3_state.logits, g_b3_model.hdr.vocab_size, recent, n_recent, 1.15f);
+    }
+
+    if (sent_len > 0u && !g_b3_cancel) {
+        qi_audio_emit(sent_buf, sent_len, 0, 0, QI_AUDIO_FLAG_SENTENCE | QI_AUDIO_FLAG_FINAL);
+    }
+
+    pthread_mutex_unlock(&g_b3_lock);
+    return new_jstring_utf8(env, out_buf, out_len);
+}
+
 JNIEXPORT void JNICALL
 Java_com_jrqsoft_qi_QiEngine_nativeClose(JNIEnv *env, jobject thiz) {
     (void)thiz;
+    g_b3_cancel = 1;
+    pthread_mutex_lock(&g_b3_lock);
+    unload_base3_locked();
+    pthread_mutex_unlock(&g_b3_lock);
+
     pthread_mutex_lock(&g_vault_lock);
     qi_audio_register_cb(NULL, NULL);
     if (g_vault) {
