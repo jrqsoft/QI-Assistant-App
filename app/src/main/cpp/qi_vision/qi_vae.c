@@ -148,13 +148,67 @@ static void vae_conv3_worker(uint32_t oc_start, uint32_t oc_end, uint32_t tid, v
             const float *w2 = p->w + (size_t)(oc + 2u) * Cin * 9u;
             const float *w3 = p->w + (size_t)(oc + 3u) * Cin * 9u;
 
-            /* Interior rows [1..H-2]: 4 output rows stay 100% resident in L1d across all Cin! */
+            /* Interior rows [1..H-2]: 4-oc x 8-col register-blocked NEON FMA across all Cin! */
             for (uint32_t r = 1u; r < H - 1u; ++r) {
                 float *QI_RESTRICT yr0 = yo0 + (size_t)r * W;
                 float *QI_RESTRICT yr1 = yo1 + (size_t)r * W;
                 float *QI_RESTRICT yr2 = yo2 + (size_t)r * W;
                 float *QI_RESTRICT yr3 = yo3 + (size_t)r * W;
-                for (uint32_t c = 0; c < W; ++c) { yr0[c] = b0; yr1[c] = b1; yr2[c] = b2; yr3[c] = b3; }
+
+                uint32_t c_done = 1u;
+#if QI_VAE_NEON
+                /* 8-pixel strips: 8 float32x4_t accumulators stay 100% in NEON regs across ALL Cin! */
+                for (uint32_t c = 1u; c + 11u <= W; c += 8u) {
+                    float32x4_t a00 = vdupq_n_f32(b0), a01 = vdupq_n_f32(b0);
+                    float32x4_t a10 = vdupq_n_f32(b1), a11 = vdupq_n_f32(b1);
+                    float32x4_t a20 = vdupq_n_f32(b2), a21 = vdupq_n_f32(b2);
+                    float32x4_t a30 = vdupq_n_f32(b3), a31 = vdupq_n_f32(b3);
+
+                    for (uint32_t ic = 0; ic < Cin; ++ic) {
+                        const float *xi = p->x + (size_t)ic * hw;
+                        const float *k0 = w0 + (size_t)ic * 9u;
+                        const float *k1 = w1 + (size_t)ic * 9u;
+                        const float *k2 = w2 + (size_t)ic * 9u;
+                        const float *k3 = w3 + (size_t)ic * 9u;
+
+#define NEON_ROW_3TAP(RPTR, KOFF) do {                                      \
+    float32x4_t va = vld1q_f32((RPTR) + c - 1u);                            \
+    float32x4_t vb = vld1q_f32((RPTR) + c + 3u);                            \
+    float32x4_t vc = vld1q_f32((RPTR) + c + 7u);                            \
+    float32x4_t x1l = vextq_f32(va, vb, 1), x1h = vextq_f32(vb, vc, 1);     \
+    float32x4_t x2l = vextq_f32(va, vb, 2), x2h = vextq_f32(vb, vc, 2);     \
+    a00 = vfmaq_n_f32(a00, va,  k0[(KOFF)+0]); a01 = vfmaq_n_f32(a01, vb,  k0[(KOFF)+0]); \
+    a00 = vfmaq_n_f32(a00, x1l, k0[(KOFF)+1]); a01 = vfmaq_n_f32(a01, x1h, k0[(KOFF)+1]); \
+    a00 = vfmaq_n_f32(a00, x2l, k0[(KOFF)+2]); a01 = vfmaq_n_f32(a01, x2h, k0[(KOFF)+2]); \
+    a10 = vfmaq_n_f32(a10, va,  k1[(KOFF)+0]); a11 = vfmaq_n_f32(a11, vb,  k1[(KOFF)+0]); \
+    a10 = vfmaq_n_f32(a10, x1l, k1[(KOFF)+1]); a11 = vfmaq_n_f32(a11, x1h, k1[(KOFF)+1]); \
+    a10 = vfmaq_n_f32(a10, x2l, k1[(KOFF)+2]); a11 = vfmaq_n_f32(a11, x2h, k1[(KOFF)+2]); \
+    a20 = vfmaq_n_f32(a20, va,  k2[(KOFF)+0]); a21 = vfmaq_n_f32(a21, vb,  k2[(KOFF)+0]); \
+    a20 = vfmaq_n_f32(a20, x1l, k2[(KOFF)+1]); a21 = vfmaq_n_f32(a21, x1h, k2[(KOFF)+1]); \
+    a20 = vfmaq_n_f32(a20, x2l, k2[(KOFF)+2]); a21 = vfmaq_n_f32(a21, x2h, k2[(KOFF)+2]); \
+    a30 = vfmaq_n_f32(a30, va,  k3[(KOFF)+0]); a31 = vfmaq_n_f32(a31, vb,  k3[(KOFF)+0]); \
+    a30 = vfmaq_n_f32(a30, x1l, k3[(KOFF)+1]); a31 = vfmaq_n_f32(a31, x1h, k3[(KOFF)+1]); \
+    a30 = vfmaq_n_f32(a30, x2l, k3[(KOFF)+2]); a31 = vfmaq_n_f32(a31, x2h, k3[(KOFF)+2]); \
+} while (0)
+                        NEON_ROW_3TAP(xi + (size_t)(r - 1u) * W, 0);
+                        NEON_ROW_3TAP(xi + (size_t)r * W,        3);
+                        NEON_ROW_3TAP(xi + (size_t)(r + 1u) * W, 6);
+#undef NEON_ROW_3TAP
+                    }
+
+                    vst1q_f32(yr0 + c, a00); vst1q_f32(yr0 + c + 4u, a01);
+                    vst1q_f32(yr1 + c, a10); vst1q_f32(yr1 + c + 4u, a11);
+                    vst1q_f32(yr2 + c, a20); vst1q_f32(yr2 + c + 4u, a21);
+                    vst1q_f32(yr3 + c, a30); vst1q_f32(yr3 + c + 4u, a31);
+                    c_done = c + 8u;
+                }
+#endif
+                /* Init borders + any remaining interior columns [c_done .. W-2] */
+                yr0[0] = b0; yr1[0] = b1; yr2[0] = b2; yr3[0] = b3;
+                yr0[W-1] = b0; yr1[W-1] = b1; yr2[W-1] = b2; yr3[W-1] = b3;
+                for (uint32_t c = c_done; c < W - 1u; ++c) {
+                    yr0[c] = b0; yr1[c] = b1; yr2[c] = b2; yr3[c] = b3;
+                }
 
                 for (uint32_t ic = 0; ic < Cin; ++ic) {
                     const float *xi = p->x + (size_t)ic * hw;
@@ -166,33 +220,7 @@ static void vae_conv3_worker(uint32_t oc_start, uint32_t oc_end, uint32_t tid, v
                     const float *k2 = w2 + (size_t)ic * 9u;
                     const float *k3 = w3 + (size_t)ic * 9u;
 
-                    uint32_t c = 1u;
-#if QI_VAE_NEON
-                    for (; c + 4u <= W - 1u; c += 4u) {
-                        float32x4_t x00 = vld1q_f32(r0 + c - 1u), x01 = vld1q_f32(r0 + c), x02 = vld1q_f32(r0 + c + 1u);
-                        float32x4_t x10 = vld1q_f32(r1 + c - 1u), x11 = vld1q_f32(r1 + c), x12 = vld1q_f32(r1 + c + 1u);
-                        float32x4_t x20 = vld1q_f32(r2 + c - 1u), x21 = vld1q_f32(r2 + c), x22 = vld1q_f32(r2 + c + 1u);
-#define NEON_CONV_OC(YR, K) do {                                      \
-    float32x4_t acc = vld1q_f32((YR) + c);                            \
-    acc = vfmaq_n_f32(acc, x00, (K)[0]);                              \
-    acc = vfmaq_n_f32(acc, x01, (K)[1]);                              \
-    acc = vfmaq_n_f32(acc, x02, (K)[2]);                              \
-    acc = vfmaq_n_f32(acc, x10, (K)[3]);                              \
-    acc = vfmaq_n_f32(acc, x11, (K)[4]);                              \
-    acc = vfmaq_n_f32(acc, x12, (K)[5]);                              \
-    acc = vfmaq_n_f32(acc, x20, (K)[6]);                              \
-    acc = vfmaq_n_f32(acc, x21, (K)[7]);                              \
-    acc = vfmaq_n_f32(acc, x22, (K)[8]);                              \
-    vst1q_f32((YR) + c, acc);                                         \
-} while (0)
-                        NEON_CONV_OC(yr0, k0);
-                        NEON_CONV_OC(yr1, k1);
-                        NEON_CONV_OC(yr2, k2);
-                        NEON_CONV_OC(yr3, k3);
-#undef NEON_CONV_OC
-                    }
-#endif
-                    for (; c < W - 1u; ++c) {
+                    for (uint32_t c = c_done; c < W - 1u; ++c) {
                         float x00 = r0[c - 1u], x01 = r0[c], x02 = r0[c + 1u];
                         float x10 = r1[c - 1u], x11 = r1[c], x12 = r1[c + 1u];
                         float x20 = r2[c - 1u], x21 = r2[c], x22 = r2[c + 1u];

@@ -179,6 +179,19 @@ void qi_b3_gemm(const qi_b3_mat_t *W,
                 int16_t *scratch_lut4,
                 uint32_t n_threads);
 
+/*
+ * Multi-matrix shared-LUT GEMM: builds activation LUT ONCE for X[n_tokens x cols]
+ * and executes Ws[0..n_mats-1] sharing the same warm LUT (e.g. QKV + gate + up).
+ */
+void qi_b3_gemm_multi(const qi_b3_mat_t *const *Ws,
+                      const float *const *biases,
+                      float *const *Ys,
+                      uint32_t n_mats,
+                      const float *X,
+                      uint32_t n_tokens,
+                      int16_t *scratch_lut4,
+                      uint32_t n_threads);
+
 /* Report active SIMD backend ("ARM64-NEON-TBL", "x86-AVX2-PSHUFB", or "C11-Scalar-LUT4") */
 const char *qi_b3_simd_backend_name(void);
 

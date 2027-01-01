@@ -84,11 +84,68 @@ typedef struct {
     float          *y;
 } vae_conv1_ctx_t;
 
+#if defined(__aarch64__) && defined(__ARM_NEON)
+#  include <arm_neon.h>
+#  define QI_VAEM_NEON 1
+#else
+#  define QI_VAEM_NEON 0
+#endif
+
 static void vae_conv1_worker(uint32_t oc_start, uint32_t oc_end, uint32_t tid, void *arg) {
     (void)tid;
     const vae_conv1_ctx_t *p = (const vae_conv1_ctx_t *)arg;
     const size_t hw = (size_t)p->H * p->W;
-    for (uint32_t oc = oc_start; oc < oc_end; ++oc) {
+    uint32_t oc = oc_start;
+#if QI_VAEM_NEON
+    for (; oc + 4u <= oc_end; oc += 4u) {
+        float *yo0 = p->y + (size_t)(oc + 0u) * hw;
+        float *yo1 = p->y + (size_t)(oc + 1u) * hw;
+        float *yo2 = p->y + (size_t)(oc + 2u) * hw;
+        float *yo3 = p->y + (size_t)(oc + 3u) * hw;
+        const float b0 = p->b16 ? fast_f16_to_f32(p->b16[oc + 0u]) : 0.0f;
+        const float b1 = p->b16 ? fast_f16_to_f32(p->b16[oc + 1u]) : 0.0f;
+        const float b2 = p->b16 ? fast_f16_to_f32(p->b16[oc + 2u]) : 0.0f;
+        const float b3 = p->b16 ? fast_f16_to_f32(p->b16[oc + 3u]) : 0.0f;
+        const uint16_t *w0 = p->w16 + (size_t)(oc + 0u) * p->Cin;
+        const uint16_t *w1 = p->w16 + (size_t)(oc + 1u) * p->Cin;
+        const uint16_t *w2 = p->w16 + (size_t)(oc + 2u) * p->Cin;
+        const uint16_t *w3 = p->w16 + (size_t)(oc + 3u) * p->Cin;
+
+        size_t i = 0;
+        for (; i + 8u <= hw; i += 8u) {
+            float32x4_t a00 = vdupq_n_f32(b0), a01 = vdupq_n_f32(b0);
+            float32x4_t a10 = vdupq_n_f32(b1), a11 = vdupq_n_f32(b1);
+            float32x4_t a20 = vdupq_n_f32(b2), a21 = vdupq_n_f32(b2);
+            float32x4_t a30 = vdupq_n_f32(b3), a31 = vdupq_n_f32(b3);
+            for (uint32_t ic = 0; ic < p->Cin; ++ic) {
+                const float *xi = p->x + (size_t)ic * hw + i;
+                float32x4_t x0 = vld1q_f32(xi), x1 = vld1q_f32(xi + 4u);
+                float f0 = fast_f16_to_f32(w0[ic]), f1 = fast_f16_to_f32(w1[ic]);
+                float f2 = fast_f16_to_f32(w2[ic]), f3 = fast_f16_to_f32(w3[ic]);
+                a00 = vfmaq_n_f32(a00, x0, f0); a01 = vfmaq_n_f32(a01, x1, f0);
+                a10 = vfmaq_n_f32(a10, x0, f1); a11 = vfmaq_n_f32(a11, x1, f1);
+                a20 = vfmaq_n_f32(a20, x0, f2); a21 = vfmaq_n_f32(a21, x1, f2);
+                a30 = vfmaq_n_f32(a30, x0, f3); a31 = vfmaq_n_f32(a31, x1, f3);
+            }
+            vst1q_f32(yo0 + i, a00); vst1q_f32(yo0 + i + 4u, a01);
+            vst1q_f32(yo1 + i, a10); vst1q_f32(yo1 + i + 4u, a11);
+            vst1q_f32(yo2 + i, a20); vst1q_f32(yo2 + i + 4u, a21);
+            vst1q_f32(yo3 + i, a30); vst1q_f32(yo3 + i + 4u, a31);
+        }
+        for (; i < hw; ++i) {
+            float s0 = b0, s1 = b1, s2 = b2, s3 = b3;
+            for (uint32_t ic = 0; ic < p->Cin; ++ic) {
+                float xv = p->x[(size_t)ic * hw + i];
+                s0 += xv * fast_f16_to_f32(w0[ic]);
+                s1 += xv * fast_f16_to_f32(w1[ic]);
+                s2 += xv * fast_f16_to_f32(w2[ic]);
+                s3 += xv * fast_f16_to_f32(w3[ic]);
+            }
+            yo0[i] = s0; yo1[i] = s1; yo2[i] = s2; yo3[i] = s3;
+        }
+    }
+#endif
+    for (; oc < oc_end; ++oc) {
         float *yo = p->y + (size_t)oc * hw;
         float bias = p->b16 ? fast_f16_to_f32(p->b16[oc]) : 0.0f;
         for (size_t i = 0; i < hw; ++i) yo[i] = bias;

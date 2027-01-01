@@ -1720,6 +1720,10 @@ QI_HOT static void dot_row9_4tok(const qi_b3_block9_t *QI_RESTRICT row_blocks,
  * ============================================================================ */
 
 #if QI_HAVE_NEON || QI_HAVE_AVX2
+static inline int fast_round_i8(float v) {
+    return (int)(v >= 0.0f ? (v + 0.5f) : (v - 0.5f));
+}
+
 static void prepare_lut4_i8(const float *QI_RESTRICT x,
                             size_t len,
                             int8_t *QI_RESTRICT out_lut8,
@@ -1744,10 +1748,10 @@ static void prepare_lut4_i8(const float *QI_RESTRICT x,
 
         for (unsigned g = 0; g < 8u; ++g) {
             const float *xg = xh + g * 4u;
-            int q0 = (int)lrintf(xg[0] * inv_s);
-            int q1 = (int)lrintf(xg[1] * inv_s);
-            int q2 = (int)lrintf(xg[2] * inv_s);
-            int q3 = (int)lrintf(xg[3] * inv_s);
+            int q0 = fast_round_i8(xg[0] * inv_s);
+            int q1 = fast_round_i8(xg[1] * inv_s);
+            int q2 = fast_round_i8(xg[2] * inv_s);
+            int q3 = fast_round_i8(xg[3] * inv_s);
             int sa = (q0 < 0 ? -q0 : q0) + (q1 < 0 ? -q1 : q1)
                    + (q2 < 0 ? -q2 : q2) + (q3 < 0 ? -q3 : q3);
             while (sa > 127) {
@@ -1782,12 +1786,85 @@ static void prepare_lut4_i8(const float *QI_RESTRICT x,
     }
 }
 
+#if QI_HAVE_NEON
+/*
+ * ARM64 NEON 8-row simultaneous (pos | neg) 8x8 byte transpose:
+ * Each input row r_i = [pos_i[0..7], neg_i[0..7]] (16 bytes, adjacent in qi_b3_block*_t).
+ * Writes transposed [pos_0..7[k]] -> dst_pn[k][col_off..col_off+7]
+ * and               [neg_0..7[k]] -> dst_pn[k][col_off+16..col_off+23].
+ */
+static inline void neon_trn_8x16_pn(uint8x16_t r0, uint8x16_t r1, uint8x16_t r2, uint8x16_t r3,
+                                    uint8x16_t r4, uint8x16_t r5, uint8x16_t r6, uint8x16_t r7,
+                                    uint8_t dst_pn[8][32], unsigned col_off) {
+    uint8x16_t a0 = vtrn1q_u8(r0, r1), a1 = vtrn2q_u8(r0, r1);
+    uint8x16_t a2 = vtrn1q_u8(r2, r3), a3 = vtrn2q_u8(r2, r3);
+    uint8x16_t a4 = vtrn1q_u8(r4, r5), a5 = vtrn2q_u8(r4, r5);
+    uint8x16_t a6 = vtrn1q_u8(r6, r7), a7 = vtrn2q_u8(r6, r7);
+
+    uint32x4_t b0 = vreinterpretq_u32_u16(vtrn1q_u16(vreinterpretq_u16_u8(a0), vreinterpretq_u16_u8(a2)));
+    uint32x4_t b2 = vreinterpretq_u32_u16(vtrn2q_u16(vreinterpretq_u16_u8(a0), vreinterpretq_u16_u8(a2)));
+    uint32x4_t b1 = vreinterpretq_u32_u16(vtrn1q_u16(vreinterpretq_u16_u8(a1), vreinterpretq_u16_u8(a3)));
+    uint32x4_t b3 = vreinterpretq_u32_u16(vtrn2q_u16(vreinterpretq_u16_u8(a1), vreinterpretq_u16_u8(a3)));
+    uint32x4_t b4 = vreinterpretq_u32_u16(vtrn1q_u16(vreinterpretq_u16_u8(a4), vreinterpretq_u16_u8(a6)));
+    uint32x4_t b6 = vreinterpretq_u32_u16(vtrn2q_u16(vreinterpretq_u16_u8(a4), vreinterpretq_u16_u8(a6)));
+    uint32x4_t b5 = vreinterpretq_u32_u16(vtrn1q_u16(vreinterpretq_u16_u8(a5), vreinterpretq_u16_u8(a7)));
+    uint32x4_t b7 = vreinterpretq_u32_u16(vtrn2q_u16(vreinterpretq_u16_u8(a5), vreinterpretq_u16_u8(a7)));
+
+    uint8x16_t c0 = vreinterpretq_u8_u32(vtrn1q_u32(b0, b4));
+    uint8x16_t c4 = vreinterpretq_u8_u32(vtrn2q_u32(b0, b4));
+    uint8x16_t c1 = vreinterpretq_u8_u32(vtrn1q_u32(b1, b5));
+    uint8x16_t c5 = vreinterpretq_u8_u32(vtrn2q_u32(b1, b5));
+    uint8x16_t c2 = vreinterpretq_u8_u32(vtrn1q_u32(b2, b6));
+    uint8x16_t c6 = vreinterpretq_u8_u32(vtrn2q_u32(b2, b6));
+    uint8x16_t c3 = vreinterpretq_u8_u32(vtrn1q_u32(b3, b7));
+    uint8x16_t c7 = vreinterpretq_u8_u32(vtrn2q_u32(b3, b7));
+
+    vst1_u8(&dst_pn[0][col_off],       vget_low_u8(c0)); vst1_u8(&dst_pn[0][col_off + 16u], vget_high_u8(c0));
+    vst1_u8(&dst_pn[1][col_off],       vget_low_u8(c1)); vst1_u8(&dst_pn[1][col_off + 16u], vget_high_u8(c1));
+    vst1_u8(&dst_pn[2][col_off],       vget_low_u8(c2)); vst1_u8(&dst_pn[2][col_off + 16u], vget_high_u8(c2));
+    vst1_u8(&dst_pn[3][col_off],       vget_low_u8(c3)); vst1_u8(&dst_pn[3][col_off + 16u], vget_high_u8(c3));
+    vst1_u8(&dst_pn[4][col_off],       vget_low_u8(c4)); vst1_u8(&dst_pn[4][col_off + 16u], vget_high_u8(c4));
+    vst1_u8(&dst_pn[5][col_off],       vget_low_u8(c5)); vst1_u8(&dst_pn[5][col_off + 16u], vget_high_u8(c5));
+    vst1_u8(&dst_pn[6][col_off],       vget_low_u8(c6)); vst1_u8(&dst_pn[6][col_off + 16u], vget_high_u8(c6));
+    vst1_u8(&dst_pn[7][col_off],       vget_low_u8(c7)); vst1_u8(&dst_pn[7][col_off + 16u], vget_high_u8(c7));
+}
+#endif
+
 static inline void repack_window_rm_to_tile16_9(const qi_b3_block9_t *QI_RESTRICT rm_strip,
                                                 size_t n_blocks, size_t b0, size_t b_cnt,
                                                 qi_b3_tile16_9_t *QI_RESTRICT dst) {
     for (size_t i = 0; i < b_cnt; ++i) {
         size_t b = b0 + i;
         qi_b3_tile16_9_t *t = &dst[i];
+#if QI_HAVE_NEON
+        for (unsigned r = 0; r < 16u; ++r) {
+            const qi_b3_block9_t *blk = &rm_strip[(size_t)r * n_blocks + b];
+            t->scale_lo[r] = blk->scale_lo;
+            t->scale_hi[r] = blk->scale_hi;
+        }
+        for (unsigned half_r = 0; half_r < 16u; half_r += 8u) {
+            const qi_b3_block9_t *b0p = &rm_strip[(size_t)(half_r + 0u) * n_blocks + b];
+            const qi_b3_block9_t *b1p = &rm_strip[(size_t)(half_r + 1u) * n_blocks + b];
+            const qi_b3_block9_t *b2p = &rm_strip[(size_t)(half_r + 2u) * n_blocks + b];
+            const qi_b3_block9_t *b3p = &rm_strip[(size_t)(half_r + 3u) * n_blocks + b];
+            const qi_b3_block9_t *b4p = &rm_strip[(size_t)(half_r + 4u) * n_blocks + b];
+            const qi_b3_block9_t *b5p = &rm_strip[(size_t)(half_r + 5u) * n_blocks + b];
+            const qi_b3_block9_t *b6p = &rm_strip[(size_t)(half_r + 6u) * n_blocks + b];
+            const qi_b3_block9_t *b7p = &rm_strip[(size_t)(half_r + 7u) * n_blocks + b];
+            neon_trn_8x16_pn(
+                vld1q_u8((const uint8_t *)&b0p->pos1), vld1q_u8((const uint8_t *)&b1p->pos1),
+                vld1q_u8((const uint8_t *)&b2p->pos1), vld1q_u8((const uint8_t *)&b3p->pos1),
+                vld1q_u8((const uint8_t *)&b4p->pos1), vld1q_u8((const uint8_t *)&b5p->pos1),
+                vld1q_u8((const uint8_t *)&b6p->pos1), vld1q_u8((const uint8_t *)&b7p->pos1),
+                t->pn1, half_r);
+            neon_trn_8x16_pn(
+                vld1q_u8((const uint8_t *)&b0p->pos3), vld1q_u8((const uint8_t *)&b1p->pos3),
+                vld1q_u8((const uint8_t *)&b2p->pos3), vld1q_u8((const uint8_t *)&b3p->pos3),
+                vld1q_u8((const uint8_t *)&b4p->pos3), vld1q_u8((const uint8_t *)&b5p->pos3),
+                vld1q_u8((const uint8_t *)&b6p->pos3), vld1q_u8((const uint8_t *)&b7p->pos3),
+                t->pn3, half_r);
+        }
+#else
         for (unsigned r = 0; r < 16u; ++r) {
             const qi_b3_block9_t *blk = &rm_strip[(size_t)r * n_blocks + b];
             t->scale_lo[r] = blk->scale_lo;
@@ -1802,6 +1879,7 @@ static inline void repack_window_rm_to_tile16_9(const qi_b3_block9_t *QI_RESTRIC
                 t->pn3[k][r + 16u] = (uint8_t)((n3 >> sh) & 0xFFu);
             }
         }
+#endif
     }
 }
 
@@ -1811,6 +1889,41 @@ static inline void repack_window_rm_to_tile16_27(const qi_b3_block27_t *QI_RESTR
     for (size_t i = 0; i < b_cnt; ++i) {
         size_t b = b0 + i;
         qi_b3_tile16_27_t *t = &dst[i];
+#if QI_HAVE_NEON
+        for (unsigned r = 0; r < 16u; ++r) {
+            const qi_b3_block27_t *blk = &rm_strip[(size_t)r * n_blocks + b];
+            t->scale_lo[r] = blk->scale_lo;
+            t->scale_hi[r] = blk->scale_hi;
+        }
+        for (unsigned half_r = 0; half_r < 16u; half_r += 8u) {
+            const qi_b3_block27_t *b0p = &rm_strip[(size_t)(half_r + 0u) * n_blocks + b];
+            const qi_b3_block27_t *b1p = &rm_strip[(size_t)(half_r + 1u) * n_blocks + b];
+            const qi_b3_block27_t *b2p = &rm_strip[(size_t)(half_r + 2u) * n_blocks + b];
+            const qi_b3_block27_t *b3p = &rm_strip[(size_t)(half_r + 3u) * n_blocks + b];
+            const qi_b3_block27_t *b4p = &rm_strip[(size_t)(half_r + 4u) * n_blocks + b];
+            const qi_b3_block27_t *b5p = &rm_strip[(size_t)(half_r + 5u) * n_blocks + b];
+            const qi_b3_block27_t *b6p = &rm_strip[(size_t)(half_r + 6u) * n_blocks + b];
+            const qi_b3_block27_t *b7p = &rm_strip[(size_t)(half_r + 7u) * n_blocks + b];
+            neon_trn_8x16_pn(
+                vld1q_u8((const uint8_t *)&b0p->pos1), vld1q_u8((const uint8_t *)&b1p->pos1),
+                vld1q_u8((const uint8_t *)&b2p->pos1), vld1q_u8((const uint8_t *)&b3p->pos1),
+                vld1q_u8((const uint8_t *)&b4p->pos1), vld1q_u8((const uint8_t *)&b5p->pos1),
+                vld1q_u8((const uint8_t *)&b6p->pos1), vld1q_u8((const uint8_t *)&b7p->pos1),
+                t->pn1, half_r);
+            neon_trn_8x16_pn(
+                vld1q_u8((const uint8_t *)&b0p->pos3), vld1q_u8((const uint8_t *)&b1p->pos3),
+                vld1q_u8((const uint8_t *)&b2p->pos3), vld1q_u8((const uint8_t *)&b3p->pos3),
+                vld1q_u8((const uint8_t *)&b4p->pos3), vld1q_u8((const uint8_t *)&b5p->pos3),
+                vld1q_u8((const uint8_t *)&b6p->pos3), vld1q_u8((const uint8_t *)&b7p->pos3),
+                t->pn3, half_r);
+            neon_trn_8x16_pn(
+                vld1q_u8((const uint8_t *)&b0p->pos9), vld1q_u8((const uint8_t *)&b1p->pos9),
+                vld1q_u8((const uint8_t *)&b2p->pos9), vld1q_u8((const uint8_t *)&b3p->pos9),
+                vld1q_u8((const uint8_t *)&b4p->pos9), vld1q_u8((const uint8_t *)&b5p->pos9),
+                vld1q_u8((const uint8_t *)&b6p->pos9), vld1q_u8((const uint8_t *)&b7p->pos9),
+                t->pn9, half_r);
+        }
+#else
         for (unsigned r = 0; r < 16u; ++r) {
             const qi_b3_block27_t *blk = &rm_strip[(size_t)r * n_blocks + b];
             t->scale_lo[r] = blk->scale_lo;
@@ -1828,6 +1941,7 @@ static inline void repack_window_rm_to_tile16_27(const qi_b3_block27_t *QI_RESTR
                 t->pn9[k][r + 16u] = (uint8_t)((n9 >> sh) & 0xFFu);
             }
         }
+#endif
     }
 }
 #endif /* QI_HAVE_NEON || QI_HAVE_AVX2 */
@@ -1864,22 +1978,25 @@ QI_HOT static void neon_tmac_strip_9(const void *QI_RESTRICT strip_ptr,
             win = tmp_win;
         }
 
-        /* 4-token register-reused sweep: load & split weight nibbles ONCE per 4 tokens! */
+        /*
+         * Zero-Spill 3-Token Fused (pn1 + pn3) NEON T-MAC kernel:
+         *  - Peak NEON regs = 27 / 32 (ZERO stack spills on AArch64!).
+         *  - Loads weight planes pn1 & pn3 ONCE per 3 tokens (3x weight reuse).
+         *  - Loads activation LUTs la/lb ONCE for BOTH pn1 and pn3 (2x fewer LUT loads!).
+         *  - Uses vaddl_s8 + vaddl_high_s8 (zero vget_high moves, 0 MUL!).
+         */
         uint32_t tok = 0;
-        for (; tok + 4u <= M; tok += 4u) {
+        for (; tok + 3u <= M; tok += 3u) {
             const int8_t *L0 = all_lut8 + (size_t)(tok + 0u) * lut8_stride + b0 * 256u;
             const int8_t *L1 = all_lut8 + (size_t)(tok + 1u) * lut8_stride + b0 * 256u;
             const int8_t *L2 = all_lut8 + (size_t)(tok + 2u) * lut8_stride + b0 * 256u;
-            const int8_t *L3 = all_lut8 + (size_t)(tok + 3u) * lut8_stride + b0 * 256u;
             const float *hs0 = all_hscales + (size_t)(tok + 0u) * hscale_stride + b0 * 2u;
             const float *hs1 = all_hscales + (size_t)(tok + 1u) * hscale_stride + b0 * 2u;
             const float *hs2 = all_hscales + (size_t)(tok + 2u) * hscale_stride + b0 * 2u;
-            const float *hs3 = all_hscales + (size_t)(tok + 3u) * hscale_stride + b0 * 2u;
 
             float *at0 = acc + (size_t)(tok + 0u) * 16u;
             float *at1 = acc + (size_t)(tok + 1u) * 16u;
             float *at2 = acc + (size_t)(tok + 2u) * 16u;
-            float *at3 = acc + (size_t)(tok + 3u) * 16u;
 
             for (size_t bi = 0; bi < b_cnt; ++bi) {
                 const qi_b3_tile16_9_t *t = &win[bi];
@@ -1890,53 +2007,38 @@ QI_HOT static void neon_tmac_strip_9(const void *QI_RESTRICT strip_ptr,
                     int16x8_t s1_0l = vdupq_n_s16(0), s1_0h = vdupq_n_s16(0);
                     int16x8_t s1_1l = vdupq_n_s16(0), s1_1h = vdupq_n_s16(0);
                     int16x8_t s1_2l = vdupq_n_s16(0), s1_2h = vdupq_n_s16(0);
-                    int16x8_t s1_3l = vdupq_n_s16(0), s1_3h = vdupq_n_s16(0);
                     int16x8_t s3_0l = vdupq_n_s16(0), s3_0h = vdupq_n_s16(0);
                     int16x8_t s3_1l = vdupq_n_s16(0), s3_1h = vdupq_n_s16(0);
                     int16x8_t s3_2l = vdupq_n_s16(0), s3_2h = vdupq_n_s16(0);
-                    int16x8_t s3_3l = vdupq_n_s16(0), s3_3h = vdupq_n_s16(0);
 
                     for (unsigned j = 0; j < 4u; ++j) {
                         const unsigned k = k_base + j;
                         const size_t goff = loff + j * 32u;
 
-#define NEON_TMAC_4T(PN32, A0L, A0H, A1L, A1H, A2L, A2H, A3L, A3H) do {            \
-    uint8x16_t bp = vld1q_u8((PN32) + 0);                                          \
-    uint8x16_t bn = vld1q_u8((PN32) + 16);                                         \
-    uint8x16_t p0 = vandq_u8(bp, mask0f), n0 = vandq_u8(bn, mask0f);               \
-    uint8x16_t p1 = vshrq_n_u8(bp, 4),    n1 = vshrq_n_u8(bn, 4);                  \
-    {                                                                              \
-        int8x16_t la = vld1q_s8(L0 + goff), lb = vld1q_s8(L0 + goff + 16u);        \
-        int8x16_t d0 = vsubq_s8(vqtbl1q_s8(la, p0), vqtbl1q_s8(la, n0));           \
-        int8x16_t d1 = vsubq_s8(vqtbl1q_s8(lb, p1), vqtbl1q_s8(lb, n1));           \
-        A0L = vaddq_s16(A0L, vaddl_s8(vget_low_s8(d0),  vget_low_s8(d1)));         \
-        A0H = vaddq_s16(A0H, vaddl_s8(vget_high_s8(d0), vget_high_s8(d1)));        \
-    }                                                                              \
-    {                                                                              \
-        int8x16_t la = vld1q_s8(L1 + goff), lb = vld1q_s8(L1 + goff + 16u);        \
-        int8x16_t d0 = vsubq_s8(vqtbl1q_s8(la, p0), vqtbl1q_s8(la, n0));           \
-        int8x16_t d1 = vsubq_s8(vqtbl1q_s8(lb, p1), vqtbl1q_s8(lb, n1));           \
-        A1L = vaddq_s16(A1L, vaddl_s8(vget_low_s8(d0),  vget_low_s8(d1)));         \
-        A1H = vaddq_s16(A1H, vaddl_s8(vget_high_s8(d0), vget_high_s8(d1)));        \
-    }                                                                              \
-    {                                                                              \
-        int8x16_t la = vld1q_s8(L2 + goff), lb = vld1q_s8(L2 + goff + 16u);        \
-        int8x16_t d0 = vsubq_s8(vqtbl1q_s8(la, p0), vqtbl1q_s8(la, n0));           \
-        int8x16_t d1 = vsubq_s8(vqtbl1q_s8(lb, p1), vqtbl1q_s8(lb, n1));           \
-        A2L = vaddq_s16(A2L, vaddl_s8(vget_low_s8(d0),  vget_low_s8(d1)));         \
-        A2H = vaddq_s16(A2H, vaddl_s8(vget_high_s8(d0), vget_high_s8(d1)));        \
-    }                                                                              \
-    {                                                                              \
-        int8x16_t la = vld1q_s8(L3 + goff), lb = vld1q_s8(L3 + goff + 16u);        \
-        int8x16_t d0 = vsubq_s8(vqtbl1q_s8(la, p0), vqtbl1q_s8(la, n0));           \
-        int8x16_t d1 = vsubq_s8(vqtbl1q_s8(lb, p1), vqtbl1q_s8(lb, n1));           \
-        A3L = vaddq_s16(A3L, vaddl_s8(vget_low_s8(d0),  vget_low_s8(d1)));         \
-        A3H = vaddq_s16(A3H, vaddl_s8(vget_high_s8(d0), vget_high_s8(d1)));        \
-    }                                                                              \
+                        uint8x16_t b1p = vld1q_u8(t->pn1[k] + 0), b1n = vld1q_u8(t->pn1[k] + 16);
+                        uint8x16_t p10 = vandq_u8(b1p, mask0f),   n10 = vandq_u8(b1n, mask0f);
+                        uint8x16_t p11 = vshrq_n_u8(b1p, 4),      n11 = vshrq_n_u8(b1n, 4);
+
+                        uint8x16_t b3p = vld1q_u8(t->pn3[k] + 0), b3n = vld1q_u8(t->pn3[k] + 16);
+                        uint8x16_t p30 = vandq_u8(b3p, mask0f),   n30 = vandq_u8(b3n, mask0f);
+                        uint8x16_t p31 = vshrq_n_u8(b3p, 4),      n31 = vshrq_n_u8(b3n, 4);
+
+#define NEON_TMAC_FUSED_TOK(LPTR, S1L, S1H, S3L, S3H) do {                         \
+    int8x16_t la = vld1q_s8((LPTR) + goff);                                        \
+    int8x16_t lb = vld1q_s8((LPTR) + goff + 16u);                                  \
+    int8x16_t d1a = vsubq_s8(vqtbl1q_s8(la, p10), vqtbl1q_s8(la, n10));            \
+    int8x16_t d1b = vsubq_s8(vqtbl1q_s8(lb, p11), vqtbl1q_s8(lb, n11));            \
+    S1L = vaddq_s16(S1L, vaddl_s8(vget_low_s8(d1a), vget_low_s8(d1b)));            \
+    S1H = vaddq_s16(S1H, vaddl_high_s8(d1a, d1b));                                 \
+    int8x16_t d3a = vsubq_s8(vqtbl1q_s8(la, p30), vqtbl1q_s8(la, n30));            \
+    int8x16_t d3b = vsubq_s8(vqtbl1q_s8(lb, p31), vqtbl1q_s8(lb, n31));            \
+    S3L = vaddq_s16(S3L, vaddl_s8(vget_low_s8(d3a), vget_low_s8(d3b)));            \
+    S3H = vaddq_s16(S3H, vaddl_high_s8(d3a, d3b));                                 \
 } while (0)
-                        NEON_TMAC_4T(t->pn1[k], s1_0l, s1_0h, s1_1l, s1_1h, s1_2l, s1_2h, s1_3l, s1_3h);
-                        NEON_TMAC_4T(t->pn3[k], s3_0l, s3_0h, s3_1l, s3_1h, s3_2l, s3_2h, s3_3l, s3_3h);
-#undef NEON_TMAC_4T
+                        NEON_TMAC_FUSED_TOK(L0, s1_0l, s1_0h, s3_0l, s3_0h);
+                        NEON_TMAC_FUSED_TOK(L1, s1_1l, s1_1h, s3_1l, s3_1h);
+                        NEON_TMAC_FUSED_TOK(L2, s1_2l, s1_2h, s3_2l, s3_2h);
+#undef NEON_TMAC_FUSED_TOK
                     }
 
                     const float *sc = (half == 0u) ? t->scale_lo : t->scale_hi;
@@ -1949,20 +2051,19 @@ QI_HOT static void neon_tmac_strip_9(const void *QI_RESTRICT strip_ptr,
     int16x8_t rh = vaddq_s16((S1H), vaddq_s16((S3H), vshlq_n_s16((S3H), 1)));      \
     float32x4_t xs = vdupq_n_f32((XHS));                                           \
     vst1q_f32((AT) + 0,  vfmaq_f32(vld1q_f32((AT) + 0),  vcvtq_f32_s32(vmovl_s16(vget_low_s16(rl))),  vmulq_f32(sc0, xs))); \
-    vst1q_f32((AT) + 4,  vfmaq_f32(vld1q_f32((AT) + 4),  vcvtq_f32_s32(vmovl_s16(vget_high_s16(rl))), vmulq_f32(sc1, xs))); \
+    vst1q_f32((AT) + 4,  vfmaq_f32(vld1q_f32((AT) + 4),  vcvtq_f32_s32(vmovl_high_s16(rl)),           vmulq_f32(sc1, xs))); \
     vst1q_f32((AT) + 8,  vfmaq_f32(vld1q_f32((AT) + 8),  vcvtq_f32_s32(vmovl_s16(vget_low_s16(rh))),  vmulq_f32(sc2, xs))); \
-    vst1q_f32((AT) + 12, vfmaq_f32(vld1q_f32((AT) + 12), vcvtq_f32_s32(vmovl_s16(vget_high_s16(rh))), vmulq_f32(sc3, xs))); \
+    vst1q_f32((AT) + 12, vfmaq_f32(vld1q_f32((AT) + 12), vcvtq_f32_s32(vmovl_high_s16(rh)),           vmulq_f32(sc3, xs))); \
 } while (0)
                     NEON_TMAC_ACC9(at0, s1_0l, s1_0h, s3_0l, s3_0h, hs0[hi_idx]);
                     NEON_TMAC_ACC9(at1, s1_1l, s1_1h, s3_1l, s3_1h, hs1[hi_idx]);
                     NEON_TMAC_ACC9(at2, s1_2l, s1_2h, s3_2l, s3_2h, hs2[hi_idx]);
-                    NEON_TMAC_ACC9(at3, s1_3l, s1_3h, s3_3l, s3_3h, hs3[hi_idx]);
 #undef NEON_TMAC_ACC9
                 }
             }
         }
 
-        /* Remainder tokens (1..3, also handles M=1 GEMV at full L1d speed!) */
+        /* Remainder tokens (1..2, also handles M=1 GEMV at full L1d speed!) */
         for (; tok < M; ++tok) {
             const int8_t *Lt = all_lut8 + (size_t)tok * lut8_stride + b0 * 256u;
             const float *hst = all_hscales + (size_t)tok * hscale_stride + b0 * 2u;
@@ -1988,8 +2089,8 @@ QI_HOT static void neon_tmac_strip_9(const void *QI_RESTRICT strip_ptr,
                             vqtbl1q_s8(la, vandq_u8(bn, mask0f)));                 \
     int8x16_t d1 = vsubq_s8(vqtbl1q_s8(lb, vshrq_n_u8(bp, 4)),                     \
                             vqtbl1q_s8(lb, vshrq_n_u8(bn, 4)));                    \
-    AL = vaddq_s16(AL, vaddl_s8(vget_low_s8(d0),  vget_low_s8(d1)));               \
-    AH = vaddq_s16(AH, vaddl_s8(vget_high_s8(d0), vget_high_s8(d1)));              \
+    AL = vaddq_s16(AL, vaddl_s8(vget_low_s8(d0), vget_low_s8(d1)));                \
+    AH = vaddq_s16(AH, vaddl_high_s8(d0, d1));                                     \
 } while (0)
                         NEON_TMAC_1T(t->pn1[k], s1l, s1h);
                         NEON_TMAC_1T(t->pn3[k], s3l, s3h);
@@ -2000,10 +2101,10 @@ QI_HOT static void neon_tmac_strip_9(const void *QI_RESTRICT strip_ptr,
                     int16x8_t rh = vaddq_s16(s1h, vaddq_s16(s3h, vshlq_n_s16(s3h, 1)));
                     const float *sc = (half == 0u) ? t->scale_lo : t->scale_hi;
                     float32x4_t xs = vdupq_n_f32(hst[bi * 2u + half]);
-                    a0 = vfmaq_f32(a0, vcvtq_f32_s32(vmovl_s16(vget_low_s16(rl))),  vmulq_f32(vld1q_f32(sc + 0),  xs));
-                    a1 = vfmaq_f32(a1, vcvtq_f32_s32(vmovl_s16(vget_high_s16(rl))), vmulq_f32(vld1q_f32(sc + 4),  xs));
-                    a2 = vfmaq_f32(a2, vcvtq_f32_s32(vmovl_s16(vget_low_s16(rh))),  vmulq_f32(vld1q_f32(sc + 8),  xs));
-                    a3 = vfmaq_f32(a3, vcvtq_f32_s32(vmovl_s16(vget_high_s16(rh))), vmulq_f32(vld1q_f32(sc + 12), xs));
+                    a0 = vfmaq_f32(a0, vcvtq_f32_s32(vmovl_s16(vget_low_s16(rl))), vmulq_f32(vld1q_f32(sc + 0),  xs));
+                    a1 = vfmaq_f32(a1, vcvtq_f32_s32(vmovl_high_s16(rl)),          vmulq_f32(vld1q_f32(sc + 4),  xs));
+                    a2 = vfmaq_f32(a2, vcvtq_f32_s32(vmovl_s16(vget_low_s16(rh))), vmulq_f32(vld1q_f32(sc + 8),  xs));
+                    a3 = vfmaq_f32(a3, vcvtq_f32_s32(vmovl_high_s16(rh)),          vmulq_f32(vld1q_f32(sc + 12), xs));
                 }
             }
             vst1q_f32(at + 0, a0); vst1q_f32(at + 4, a1);
@@ -2545,6 +2646,7 @@ typedef struct {
     size_t             hscale_stride; /* cols / 32 */
     uint32_t           n_tokens;
     uint32_t           n_active;
+    uint32_t          *strip_cursor; /* lock-free dynamic work-stealing cursor for big.LITTLE! */
 } qi_gemm_task_t;
 
 typedef struct {
@@ -2554,6 +2656,7 @@ typedef struct {
     void          *pfor_ctx;
     uint32_t       pfor_total;
     uint32_t       pfor_active;
+    uint32_t      *pfor_cursor; /* lock-free dynamic work-stealing cursor for VAE/Attn/LUT! */
 } qi_pool_job_t;
 
 typedef struct {
@@ -2567,6 +2670,7 @@ typedef struct {
     uint32_t        pending;
     int             stop;
     int             initialized;
+    uint32_t        work_cursor;
     qi_pool_job_t   job;
 } qi_b3_pool_t;
 
@@ -2584,18 +2688,51 @@ static void run_gemm_shard(const qi_gemm_task_t *t, uint32_t tid) {
     const size_t lstr = t->lut_stride;
 
 #if QI_HAVE_NEON || QI_HAVE_AVX2
-    /* Ultra-fast T-MAC int8_t 4-token Zero-MUL path (both TILE16-256b & ROW_MAJOR!) */
+    /* Ultra-fast T-MAC int8_t Zero-MUL path with lock-free atomic big.LITTLE work-stealing! */
     if (t->all_lut8 && (rows % 16u) == 0u) {
         const uint32_t n_strips = rows / 16u;
+        const int is_tile16 = (t->W->layout == QI_B3_LAYOUT_TILE16_256B);
+        const size_t strip_bytes = 16u * n_blocks * qi_b3_block_bytes(t->W->fmt);
+        const uint8_t *base = (const uint8_t *)t->W->blocks;
+        const uint32_t step = (t->n_active > 1u && n_strips >= 8u * t->n_active) ? 2u : 1u;
+
+        if (t->strip_cursor && t->n_active > 1u) {
+            for (;;) {
+                uint32_t ss = __atomic_fetch_add(t->strip_cursor, step, __ATOMIC_RELAXED);
+                if (ss >= n_strips) break;
+                uint32_t se = ss + step;
+                if (se > n_strips) se = n_strips;
+                for (uint32_t s = ss; s < se; ++s) {
+                    uint32_t r = s * 16u;
+                    const void *sp = base + (size_t)s * strip_bytes;
+                    const float *b16 = t->bias ? (t->bias + r) : NULL;
+                    if (t->W->fmt == QI_B3_FMT_B3_9) {
+#if QI_HAVE_NEON
+                        neon_tmac_strip_9(sp, is_tile16, n_blocks, t->all_lut8, lstr,
+                                          t->x_scales, t->hscale_stride, b16, M, rows, r, t->Y);
+#else
+                        avx2_tmac_strip_9(sp, is_tile16, n_blocks, t->all_lut8, lstr,
+                                          t->x_scales, t->hscale_stride, b16, M, rows, r, t->Y);
+#endif
+                    } else {
+#if QI_HAVE_NEON
+                        neon_tmac_strip_27(sp, is_tile16, n_blocks, t->all_lut8, lstr,
+                                           t->x_scales, t->hscale_stride, b16, M, rows, r, t->Y);
+#else
+                        avx2_tmac_strip_27(sp, is_tile16, n_blocks, t->all_lut8, lstr,
+                                           t->x_scales, t->hscale_stride, b16, M, rows, r, t->Y);
+#endif
+                    }
+                }
+            }
+            return;
+        }
+
         const uint32_t strips_per = (n_strips + t->n_active - 1u) / t->n_active;
         const uint32_t ss = tid * strips_per;
         if (ss >= n_strips) return;
         uint32_t se = ss + strips_per;
         if (se > n_strips) se = n_strips;
-        const int is_tile16 = (t->W->layout == QI_B3_LAYOUT_TILE16_256B);
-        const size_t strip_bytes = 16u * n_blocks * qi_b3_block_bytes(t->W->fmt);
-        const uint8_t *base = (const uint8_t *)t->W->blocks;
-
         for (uint32_t s = ss; s < se; ++s) {
             uint32_t r = s * 16u;
             const void *sp = base + (size_t)s * strip_bytes;
@@ -2778,12 +2915,28 @@ static void run_pool_job_shard(const qi_pool_job_t *job, uint32_t tid) {
         if (tid < job->gemm.n_active) run_gemm_shard(&job->gemm, tid);
     } else if (job->kind == 1 && job->pfor_fn) {
         if (tid < job->pfor_active) {
-            uint32_t chunk = (job->pfor_total + job->pfor_active - 1u) / job->pfor_active;
-            uint32_t s = tid * chunk;
-            if (s < job->pfor_total) {
-                uint32_t e = s + chunk;
-                if (e > job->pfor_total) e = job->pfor_total;
-                job->pfor_fn(s, e, tid, job->pfor_ctx);
+            if (job->pfor_cursor && job->pfor_active > 1u) {
+                uint32_t step = 1u;
+                if ((job->pfor_total % 4u) == 0u && job->pfor_total >= 4u * job->pfor_active) {
+                    step = 4u; /* Preserves 4-oc NEON register tiling in VAE Conv2D! */
+                } else if (job->pfor_total >= 16u * job->pfor_active) {
+                    step = 4u;
+                }
+                for (;;) {
+                    uint32_t s = __atomic_fetch_add(job->pfor_cursor, step, __ATOMIC_RELAXED);
+                    if (s >= job->pfor_total) break;
+                    uint32_t e = s + step;
+                    if (e > job->pfor_total) e = job->pfor_total;
+                    job->pfor_fn(s, e, tid, job->pfor_ctx);
+                }
+            } else {
+                uint32_t chunk = (job->pfor_total + job->pfor_active - 1u) / job->pfor_active;
+                uint32_t s = tid * chunk;
+                if (s < job->pfor_total) {
+                    uint32_t e = s + chunk;
+                    if (e > job->pfor_total) e = job->pfor_total;
+                    job->pfor_fn(s, e, tid, job->pfor_ctx);
+                }
             }
         }
     }
@@ -2871,10 +3024,16 @@ static void pool_dispatch(const qi_pool_job_t *job, uint32_t n_threads) {
     if (active_workers > n_threads - 1u) active_workers = n_threads - 1u;
 
     qi_pool_job_t j = *job;
-    if (j.kind == 0) j.gemm.n_active = active_workers + 1u;
-    else             j.pfor_active   = active_workers + 1u;
+    if (j.kind == 0) {
+        j.gemm.n_active     = active_workers + 1u;
+        j.gemm.strip_cursor = &g_pool.work_cursor;
+    } else {
+        j.pfor_active = active_workers + 1u;
+        j.pfor_cursor = &g_pool.work_cursor;
+    }
 
     pthread_mutex_lock(&g_pool.mu);
+    __atomic_store_n(&g_pool.work_cursor, 0u, __ATOMIC_RELAXED);
     g_pool.job = j;
     g_pool.pending = g_pool.worker_count;
     g_pool.gen++;
@@ -2954,22 +3113,32 @@ static void lut8_prep_worker(uint32_t start, uint32_t end, uint32_t tid, void *a
 }
 #endif
 
-void qi_b3_gemm(const qi_b3_mat_t *W,
-                const float *X,
-                uint32_t n_tokens,
-                const float *bias,
-                float *Y,
-                int16_t *scratch_lut4,
-                uint32_t n_threads) {
-    if (!W || !X || !Y || n_tokens == 0u || W->rows == 0u || W->cols == 0u) return;
+void qi_b3_gemm_multi(const qi_b3_mat_t *const *Ws,
+                      const float *const *biases,
+                      float *const *Ys,
+                      uint32_t n_mats,
+                      const float *X,
+                      uint32_t n_tokens,
+                      int16_t *scratch_lut4,
+                      uint32_t n_threads) {
+    if (!Ws || !Ys || !X || n_mats == 0u || n_tokens == 0u || !Ws[0]) return;
+    const uint32_t cols = Ws[0]->cols;
+    if (cols == 0u) return;
 
-    const size_t lut_stride = (size_t)(W->cols / 4u) * 16u;
+    const size_t lut_stride = (size_t)(cols / 4u) * 16u;
     if (n_threads < 1u) n_threads = 1u;
     if (n_threads > QI_B3_MAX_THREADS) n_threads = QI_B3_MAX_THREADS;
 
 #if QI_HAVE_NEON || QI_HAVE_AVX2
-    if ((W->rows % 16u) == 0u) {
-        const size_t hscale_stride = (size_t)(W->cols / 32u);
+    int all_mult16 = 1;
+    for (uint32_t m = 0; m < n_mats; ++m) {
+        if (!Ws[m] || !Ys[m] || Ws[m]->cols != cols || Ws[m]->rows == 0u || (Ws[m]->rows % 16u) != 0u) {
+            all_mult16 = 0;
+            break;
+        }
+    }
+    if (all_mult16) {
+        const size_t hscale_stride = (size_t)(cols / 32u);
         int8_t *lut8_buf = (int8_t *)scratch_lut4;
         int own_lut8 = 0;
         if (!lut8_buf) {
@@ -2986,35 +3155,38 @@ void qi_b3_gemm(const qi_b3_mat_t *W,
         }
 
         if (n_tokens >= 16u && n_threads > 1u) {
-            lut_prep_ctx_t lctx = { X, NULL, lut8_buf, hscales, W->cols, lut_stride, hscale_stride };
+            lut_prep_ctx_t lctx = { X, NULL, lut8_buf, hscales, cols, lut_stride, hscale_stride };
             qi_b3_parallel_for(n_tokens, n_threads, lut8_prep_worker, &lctx);
         } else {
             for (uint32_t t = 0; t < n_tokens; ++t) {
-                prepare_lut4_i8(X + (size_t)t * W->cols, W->cols,
+                prepare_lut4_i8(X + (size_t)t * cols, cols,
                                 lut8_buf + (size_t)t * lut_stride,
                                 hscales + (size_t)t * hscale_stride);
             }
         }
 
-        uint32_t gemm_threads = n_threads;
-        const uint32_t n_strips = W->rows / 16u;
-        if (gemm_threads > n_strips) gemm_threads = n_strips;
-        if (gemm_threads < 1u) gemm_threads = 1u;
+        for (uint32_t m = 0; m < n_mats; ++m) {
+            const qi_b3_mat_t *W = Ws[m];
+            uint32_t gemm_threads = n_threads;
+            const uint32_t n_strips = W->rows / 16u;
+            if (gemm_threads > n_strips) gemm_threads = n_strips;
+            if (gemm_threads < 1u) gemm_threads = 1u;
 
-        qi_pool_job_t job;
-        memset(&job, 0, sizeof(job));
-        job.kind               = 0;
-        job.gemm.W             = W;
-        job.gemm.all_lut8      = lut8_buf;
-        job.gemm.x_scales      = hscales;
-        job.gemm.bias          = bias;
-        job.gemm.Y             = Y;
-        job.gemm.lut_stride    = lut_stride;
-        job.gemm.hscale_stride = hscale_stride;
-        job.gemm.n_tokens      = n_tokens;
-        job.gemm.n_active      = gemm_threads;
+            qi_pool_job_t job;
+            memset(&job, 0, sizeof(job));
+            job.kind               = 0;
+            job.gemm.W             = W;
+            job.gemm.all_lut8      = lut8_buf;
+            job.gemm.x_scales      = hscales;
+            job.gemm.bias          = biases ? biases[m] : NULL;
+            job.gemm.Y             = Ys[m];
+            job.gemm.lut_stride    = lut_stride;
+            job.gemm.hscale_stride = hscale_stride;
+            job.gemm.n_tokens      = n_tokens;
+            job.gemm.n_active      = gemm_threads;
 
-        pool_dispatch(&job, gemm_threads);
+            pool_dispatch(&job, gemm_threads);
+        }
 
         if (hscales != stack_hs) free(hscales);
         if (own_lut8) free(lut8_buf);
@@ -3038,34 +3210,52 @@ void qi_b3_gemm(const qi_b3_mat_t *W,
     }
 
     if (n_tokens >= 16u && n_threads > 1u) {
-        lut_prep_ctx_t lctx = { X, lut_buf, NULL, x_scales, W->cols, lut_stride, 0u };
+        lut_prep_ctx_t lctx = { X, lut_buf, NULL, x_scales, cols, lut_stride, 0u };
         qi_b3_parallel_for(n_tokens, n_threads, lut_prep_worker, &lctx);
     } else {
         for (uint32_t t = 0; t < n_tokens; ++t) {
-            x_scales[t] = qi_b3_prepare_lut4(X + (size_t)t * W->cols, W->cols,
+            x_scales[t] = qi_b3_prepare_lut4(X + (size_t)t * cols, cols,
                                              lut_buf + (size_t)t * lut_stride);
         }
     }
 
-    uint32_t gemm_threads = n_threads;
-    if (gemm_threads > W->rows) gemm_threads = W->rows;
+    for (uint32_t m = 0; m < n_mats; ++m) {
+        const qi_b3_mat_t *W = Ws[m];
+        if (!W || !Ys[m] || W->rows == 0u || W->cols != cols) continue;
+        uint32_t gemm_threads = n_threads;
+        if (gemm_threads > W->rows) gemm_threads = W->rows;
 
-    qi_pool_job_t job;
-    memset(&job, 0, sizeof(job));
-    job.kind            = 0;
-    job.gemm.W          = W;
-    job.gemm.all_lut4   = lut_buf;
-    job.gemm.x_scales   = x_scales;
-    job.gemm.bias       = bias;
-    job.gemm.Y          = Y;
-    job.gemm.lut_stride = lut_stride;
-    job.gemm.n_tokens   = n_tokens;
-    job.gemm.n_active   = gemm_threads;
+        qi_pool_job_t job;
+        memset(&job, 0, sizeof(job));
+        job.kind            = 0;
+        job.gemm.W          = W;
+        job.gemm.all_lut4   = lut_buf;
+        job.gemm.x_scales   = x_scales;
+        job.gemm.bias       = biases ? biases[m] : NULL;
+        job.gemm.Y          = Ys[m];
+        job.gemm.lut_stride = lut_stride;
+        job.gemm.n_tokens   = n_tokens;
+        job.gemm.n_active   = gemm_threads;
 
-    pool_dispatch(&job, gemm_threads);
+        pool_dispatch(&job, gemm_threads);
+    }
 
     if (x_scales != stack_scales) free(x_scales);
     if (own_lut) free(lut_buf);
+}
+
+void qi_b3_gemm(const qi_b3_mat_t *W,
+                const float *X,
+                uint32_t n_tokens,
+                const float *bias,
+                float *Y,
+                int16_t *scratch_lut4,
+                uint32_t n_threads) {
+    if (!W || !X || !Y || n_tokens == 0u || W->rows == 0u || W->cols == 0u) return;
+    const qi_b3_mat_t *Ws[1] = { W };
+    const float *bs[1] = { bias };
+    float *Ys[1] = { Y };
+    qi_b3_gemm_multi(Ws, bs, Ys, 1u, X, n_tokens, scratch_lut4, n_threads);
 }
 
 void qi_b3_gemv(const qi_b3_mat_t *W,

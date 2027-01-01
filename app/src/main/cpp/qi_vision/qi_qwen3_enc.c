@@ -748,11 +748,13 @@ int qi_qwen3_enc_encode_ex(const qi_qwen3_enc_t *enc,
         }
         const qi_qwen3_layer_t *lyr = &enc->layers[l];
 
-        /* Pre-attention RMSNorm + Base-3 Q/K/V projections */
+        /* Pre-attention RMSNorm + Base-3 Q/K/V projections (shared LUT8!) */
         q3_rms_norm_rows(hidden, lyr->in_norm_w, S, D, h->rms_eps, norm_buf);
-        qi_b3_gemm(&lyr->q_proj, norm_buf, S, NULL, Q_buf, lut_sc, threads);
-        qi_b3_gemm(&lyr->k_proj, norm_buf, S, NULL, K_buf, lut_sc, threads);
-        qi_b3_gemm(&lyr->v_proj, norm_buf, S, NULL, V_buf, lut_sc, threads);
+        {
+            const qi_b3_mat_t *Ws[3] = { &lyr->q_proj, &lyr->k_proj, &lyr->v_proj };
+            float *Ys[3] = { Q_buf, K_buf, V_buf };
+            qi_b3_gemm_multi(Ws, NULL, Ys, 3u, norm_buf, S, lut_sc, threads);
+        }
 
         /* Per-head Q/K RMSNorm + Precomputed Split-Half NeoX RoPE */
         q3_head_rms_norm(Q_buf, lyr->q_norm_w, S, NH,  HD, h->rms_eps);
@@ -766,10 +768,13 @@ int qi_qwen3_enc_encode_ex(const qi_qwen3_enc_t *enc,
         qi_b3_gemm(&lyr->o_proj, attn_out, S, NULL, proj_out, lut_sc, threads);
         for (size_t i = 0; i < (size_t)S * D; ++i) hidden[i] += proj_out[i];
 
-        /* Post-attention RMSNorm + Base-3 SwiGLU MLP + Residual */
+        /* Post-attention RMSNorm + Base-3 SwiGLU MLP + Residual (shared LUT8!) */
         q3_rms_norm_rows(hidden, lyr->post_norm_w, S, D, h->rms_eps, norm_buf);
-        qi_b3_gemm(&lyr->gate_proj, norm_buf, S, NULL, mlp_gate, lut_sc, threads);
-        qi_b3_gemm(&lyr->up_proj,   norm_buf, S, NULL, mlp_up,   lut_sc, threads);
+        {
+            const qi_b3_mat_t *Ws[2] = { &lyr->gate_proj, &lyr->up_proj };
+            float *Ys[2] = { mlp_gate, mlp_up };
+            qi_b3_gemm_multi(Ws, NULL, Ys, 2u, norm_buf, S, lut_sc, threads);
+        }
         for (size_t i = 0; i < (size_t)S * M; ++i) mlp_gate[i] = q3_silu(mlp_gate[i]) * mlp_up[i];
         qi_b3_gemm(&lyr->down_proj, mlp_gate, S, NULL, proj_out, lut_sc, threads);
         for (size_t i = 0; i < (size_t)S * D; ++i) hidden[i] += proj_out[i];

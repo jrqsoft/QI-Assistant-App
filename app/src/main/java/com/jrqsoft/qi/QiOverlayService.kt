@@ -816,9 +816,14 @@ class QiOverlayService : Service(), QiEngine.Listener {
             .replace("é", "e").replace("ê", "e").replace("í", "i")
             .replace("ó", "o").replace("ô", "o").replace("õ", "o").replace("ú", "u")
             .replace("ç", "c")
+            .trim()
+        val isMathLog = norm.contains("log(") || norm.contains("log10") || norm.contains("log2") || norm.contains("logaritmo")
+        val hasLogWord = !isMathLog && Regex("\\blog(s)?\\b").containsMatchIn(norm)
+        val hasStatusWord = Regex("\\bstatus\\b").containsMatchIn(norm)
         val isStatusIntent = (
-            (norm.contains("log") && (norm.contains("seu") || norm.contains("status") || norm.contains("agora") || norm.contains("momento") || norm.contains("sistema") || norm.contains("tempo real"))) ||
-            (norm.contains("status") && (norm.contains("seu") || norm.contains("sistema") || norm.contains("agora") || norm.contains("celular") || norm.contains("qi"))) ||
+            hasLogWord ||
+            hasStatusWord ||
+            norm.contains("telemetria") ||
             norm.contains("diagnostico") ||
             (norm.contains("bateria") && norm.contains("memoria"))
         )
@@ -842,6 +847,19 @@ class QiOverlayService : Service(), QiEngine.Listener {
         val sf = android.os.StatFs(filesDir.absolutePath)
         val freeDisk = Formatter.formatShortFileSize(this, sf.availableBytes)
         val cpus = Runtime.getRuntime().availableProcessors()
+        val reservedCpus = when {
+            cpus >= 4 -> 2
+            cpus == 3 -> 1
+            else -> 0
+        }
+        val calcCpus = (cpus - reservedCpus).coerceAtLeast(1)
+        val cpuDesc = if (reservedCpus >= 2) {
+            "$cpus cores (CPU 0-1 livres + $calcCpus Calc)"
+        } else if (reservedCpus == 1) {
+            "$cpus cores (CPU 0 livre + $calcCpus Calc)"
+        } else {
+            "$cpus cores"
+        }
         val st = latestStatus
         val flashInfo = if (st != null) {
             "${st.committedRecords} lições (${Formatter.formatShortFileSize(this, st.activeSegBytes)})"
@@ -862,7 +880,7 @@ class QiOverlayService : Service(), QiEngine.Listener {
             appendLine("🔋 Bateria: ${if (battPct >= 0) "$battPct%" else "N/A"}${if (plugged) " ⚡" else ""} · ${String.format("%.1f°C", tempC)}")
             appendLine("🧠 RAM: $availRam livre / $totalRam total (Nativa: $nativeHeap)")
             appendLine("💾 Flash livre: $freeDisk · Banco O(1): $flashInfo")
-            appendLine("⚙️ CPU: $cpus cores (1 IO + ${ (cpus - 1).coerceAtLeast(1) } Calc)")
+            appendLine("⚙️ CPU: $cpuDesc")
             append("🎨 Vision: $visionInfo")
         }
 

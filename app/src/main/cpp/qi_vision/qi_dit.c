@@ -18,6 +18,13 @@
 #  define M_PI 3.14159265358979323846
 #endif
 
+#if defined(__aarch64__) && defined(__ARM_NEON)
+#  include <arm_neon.h>
+#  define QI_DIT_NEON 1
+#else
+#  define QI_DIT_NEON 0
+#endif
+
 /* ============================================================================
  * 1. Deterministic PRNG (Xoshiro256** + Box-Muller Gaussian)
  * ============================================================================ */
@@ -365,7 +372,16 @@ static void dit_attn_heads_worker(uint32_t h_start, uint32_t h_end, uint32_t tid
                 for (uint32_t j = 0; j < tile_n; ++j) {
                     const float *k = c->K + (size_t)(k0 + j) * row_stride + h_off;
                     float dot = 0.0f;
-                    for (uint32_t d = 0; d < HD; ++d) dot += q[d] * k[d];
+                    uint32_t d = 0u;
+#if QI_DIT_NEON
+                    float32x4_t acc0 = vdupq_n_f32(0.0f), acc1 = vdupq_n_f32(0.0f);
+                    for (; d + 8u <= HD; d += 8u) {
+                        acc0 = vfmaq_f32(acc0, vld1q_f32(q + d),      vld1q_f32(k + d));
+                        acc1 = vfmaq_f32(acc1, vld1q_f32(q + d + 4u), vld1q_f32(k + d + 4u));
+                    }
+                    dot = vaddvq_f32(vaddq_f32(acc0, acc1));
+#endif
+                    for (; d < HD; ++d) dot += q[d] * k[d];
                     float s = dot * scale;
                     scores[j] = s;
                     if (s > tile_max) tile_max = s;
@@ -374,7 +390,14 @@ static void dit_attn_heads_worker(uint32_t h_start, uint32_t h_end, uint32_t tid
                 float m_new = (tile_max > m_i) ? tile_max : m_i;
                 float alpha = expf(m_i - m_new);
                 if (l_i > 0.0f) {
-                    for (uint32_t d = 0; d < HD; ++d) o[d] *= alpha;
+                    uint32_t d = 0u;
+#if QI_DIT_NEON
+                    float32x4_t va = vdupq_n_f32(alpha);
+                    for (; d + 4u <= HD; d += 4u) {
+                        vst1q_f32(o + d, vmulq_f32(vld1q_f32(o + d), va));
+                    }
+#endif
+                    for (; d < HD; ++d) o[d] *= alpha;
                     l_i *= alpha;
                 }
 
@@ -382,7 +405,15 @@ static void dit_attn_heads_worker(uint32_t h_start, uint32_t h_end, uint32_t tid
                     float p = expf(scores[j] - m_new);
                     l_i += p;
                     const float *v = c->V + (size_t)(k0 + j) * row_stride + h_off;
-                    for (uint32_t d = 0; d < HD; ++d) o[d] += p * v[d];
+                    uint32_t d = 0u;
+#if QI_DIT_NEON
+                    float32x4_t vp = vdupq_n_f32(p);
+                    for (; d + 8u <= HD; d += 8u) {
+                        vst1q_f32(o + d,      vfmaq_f32(vld1q_f32(o + d),      vld1q_f32(v + d),      vp));
+                        vst1q_f32(o + d + 4u, vfmaq_f32(vld1q_f32(o + d + 4u), vld1q_f32(v + d + 4u), vp));
+                    }
+#endif
+                    for (; d < HD; ++d) o[d] += p * v[d];
                 }
                 m_i = m_new;
             }
@@ -1158,15 +1189,21 @@ static int dit_forward_step_cached(const qi_dit_model_t *m,
         gated_residual_add(img_h, sc->proj_out + (size_t)n_txt * D, sc->mod_img + 2*D, n_img, D);
 
         adaln_modulate_tokens(txt_h, n_txt, D, sc->mod_txt + 3*D, sc->mod_txt + 4*D, h->rms_eps, sc->norm_buf);
-        qi_b3_gemm(&blk->txt_mlp_gate, sc->norm_buf, n_txt, NULL, sc->mlp_gate, sc->lut_sc, n_threads);
-        qi_b3_gemm(&blk->txt_mlp_up,   sc->norm_buf, n_txt, NULL, sc->mlp_up,   sc->lut_sc, n_threads);
+        {
+            const qi_b3_mat_t *Ws[2] = { &blk->txt_mlp_gate, &blk->txt_mlp_up };
+            float *Ys[2] = { sc->mlp_gate, sc->mlp_up };
+            qi_b3_gemm_multi(Ws, NULL, Ys, 2u, sc->norm_buf, n_txt, sc->lut_sc, n_threads);
+        }
         swiglu_inplace(sc->mlp_gate, sc->mlp_up, (size_t)n_txt * M);
         qi_b3_gemm(&blk->txt_mlp_down, sc->mlp_gate, n_txt, NULL, sc->proj_out, sc->lut_sc, n_threads);
         gated_residual_add(txt_h, sc->proj_out, sc->mod_txt + 5*D, n_txt, D);
 
         adaln_modulate_tokens(img_h, n_img, D, sc->mod_img + 3*D, sc->mod_img + 4*D, h->rms_eps, sc->norm_buf);
-        qi_b3_gemm(&blk->img_mlp_gate, sc->norm_buf, n_img, NULL, sc->mlp_gate, sc->lut_sc, n_threads);
-        qi_b3_gemm(&blk->img_mlp_up,   sc->norm_buf, n_img, NULL, sc->mlp_up,   sc->lut_sc, n_threads);
+        {
+            const qi_b3_mat_t *Ws[2] = { &blk->img_mlp_gate, &blk->img_mlp_up };
+            float *Ys[2] = { sc->mlp_gate, sc->mlp_up };
+            qi_b3_gemm_multi(Ws, NULL, Ys, 2u, sc->norm_buf, n_img, sc->lut_sc, n_threads);
+        }
         swiglu_inplace(sc->mlp_gate, sc->mlp_up, (size_t)n_img * M);
         qi_b3_gemm(&blk->img_mlp_down, sc->mlp_gate, n_img, NULL, sc->proj_out, sc->lut_sc, n_threads);
         gated_residual_add(img_h, sc->proj_out, sc->mod_img + 5*D, n_img, D);
@@ -1188,7 +1225,14 @@ static int dit_forward_step_cached(const qi_dit_model_t *m,
         const qi_dit_single_block_t *blk = &m->single_blocks[l];
 
         adaln_modulate_tokens(sc->joint, n_all, D, sc->mod_sgl + 0*D, sc->mod_sgl + 1*D, h->rms_eps, sc->norm_buf);
-        qi_b3_gemm(&blk->qkv, sc->norm_buf, n_all, NULL, sc->qkv_buf, sc->lut_sc, n_threads);
+        if (parallel_single) {
+            /* FLUX.2 parallel single block: QKV + MLP gate + MLP up ALL share sc->norm_buf (1x LUT8 instead of 3x!) */
+            const qi_b3_mat_t *Ws[3] = { &blk->qkv, &blk->mlp_gate, &blk->mlp_up };
+            float *Ys[3] = { sc->qkv_buf, sc->mlp_gate, sc->mlp_up };
+            qi_b3_gemm_multi(Ws, NULL, Ys, 3u, sc->norm_buf, n_all, sc->lut_sc, n_threads);
+        } else {
+            qi_b3_gemm(&blk->qkv, sc->norm_buf, n_all, NULL, sc->qkv_buf, sc->lut_sc, n_threads);
+        }
         split_qkv_and_norm(sc->qkv_buf, n_all, NH, HD, blk->q_norm, blk->k_norm,
                            h->rms_eps, sc->Q_buf, sc->K_buf, sc->V_buf);
 
@@ -1198,9 +1242,6 @@ static int dit_forward_step_cached(const qi_dit_model_t *m,
 
         if (parallel_single) {
             qi_b3_gemm(&blk->proj, sc->attn_out, n_all, NULL, sc->proj_out, sc->lut_sc, n_threads);
-
-            qi_b3_gemm(&blk->mlp_gate, sc->norm_buf, n_all, NULL, sc->mlp_gate, sc->lut_sc, n_threads);
-            qi_b3_gemm(&blk->mlp_up,   sc->norm_buf, n_all, NULL, sc->mlp_up,   sc->lut_sc, n_threads);
             swiglu_inplace(sc->mlp_gate, sc->mlp_up, (size_t)n_all * M);
             qi_b3_gemm(&blk->mlp_down, sc->mlp_gate, n_all, NULL, sc->attn_out, sc->lut_sc, n_threads);
 
@@ -1212,8 +1253,11 @@ static int dit_forward_step_cached(const qi_dit_model_t *m,
             gated_residual_add(sc->joint, sc->proj_out, sc->mod_sgl + 2*D, n_all, D);
 
             adaln_modulate_tokens(sc->joint, n_all, D, sc->mod_sgl + 0*D, sc->mod_sgl + 1*D, h->rms_eps, sc->norm_buf);
-            qi_b3_gemm(&blk->mlp_gate, sc->norm_buf, n_all, NULL, sc->mlp_gate, sc->lut_sc, n_threads);
-            qi_b3_gemm(&blk->mlp_up,   sc->norm_buf, n_all, NULL, sc->mlp_up,   sc->lut_sc, n_threads);
+            {
+                const qi_b3_mat_t *Ws[2] = { &blk->mlp_gate, &blk->mlp_up };
+                float *Ys[2] = { sc->mlp_gate, sc->mlp_up };
+                qi_b3_gemm_multi(Ws, NULL, Ys, 2u, sc->norm_buf, n_all, sc->lut_sc, n_threads);
+            }
             swiglu_inplace(sc->mlp_gate, sc->mlp_up, (size_t)n_all * M);
             qi_b3_gemm(&blk->mlp_down, sc->mlp_gate, n_all, NULL, sc->proj_out, sc->lut_sc, n_threads);
             gated_residual_add(sc->joint, sc->proj_out, sc->mod_sgl + 2*D, n_all, D);
