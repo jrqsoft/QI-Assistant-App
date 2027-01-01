@@ -784,17 +784,17 @@ class QiOverlayService : Service(), QiEngine.Listener {
         )
     }
 
-    private fun runVisionGeneration(prompt: String, intent: Int, currentSeq: Int) {
+    private fun runVisionGeneration(prompt: String, intent: Int, currentSeq: Long) {
         val isVideo = (intent == QiVisionModule.INTENT_VIDEO)
         val cleanPrompt = QiVisionModule.extractCleanPrompt(prompt).ifBlank { prompt }
         val steps = 4
-        val width = if (isVideo) 128 else 256
-        val height = if (isVideo) 128 else 256
+        val imgW = if (isVideo) 128 else 256
+        val imgH = if (isVideo) 128 else 256
         val frames = if (isVideo) 4 else 1
 
         /* Expand chat panel height slightly so inline image + Download button fit cleanly */
         if (!isExpanded) {
-            scrollChat?.layoutParams = scrollChat?.layoutParams?.apply { height = dp(260) }
+            scrollChat?.layoutParams = scrollChat?.layoutParams?.apply { this.height = dp(260) }
             refreshPanelLayout()
         }
 
@@ -817,8 +817,8 @@ class QiOverlayService : Service(), QiEngine.Listener {
             val result = QiVisionModule.generate(
                 prompt = cleanPrompt,
                 outputPath = targetPath,
-                width = width,
-                height = height,
+                width = imgW,
+                height = imgH,
                 steps = steps,
                 frames = frames,
                 threads = 0,
@@ -855,7 +855,7 @@ class QiOverlayService : Service(), QiEngine.Listener {
                 val previewFile = if (isVideo) File("${targetPath}_000.png") else File(targetPath)
                 val bmp = if (previewFile.exists()) BitmapFactory.decodeFile(previewFile.absolutePath) else null
                 val totalMs = result.totalMs.toLong().coerceAtLeast(1L)
-                val badgeDone = "🎨 BASE-3 VISION · ${width}×${height} · ${totalMs} ms"
+                val badgeDone = "🎨 BASE-3 VISION · ${imgW}×${imgH} · ${totalMs} ms"
 
                 tvPanelLatency?.text = badgeDone
                 placeholder.badge?.text = badgeDone
