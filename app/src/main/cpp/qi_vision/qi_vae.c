@@ -120,10 +120,227 @@ typedef struct {
 } vae_conv3_ctx_t;
 
 /*
- * Row-tiled 4-output-channel 3x3 Conv2D micro-kernel:
- *  - Loops `r` OUTER and `ic` INNER so 4 output rows (<= 4 KB!) stay 100% HOT in L1d cache!
- *  - Loads input rows r0, r1, r2 ONCE and updates 4 output channels simultaneously via FMA!
+ * Zero-Spill HWC-Packed 4-Pixel x 8-Output-Channel 3x3 Conv2D Leaf Kernel:
+ *  - Input `x_hwc` is 1-pixel zero-padded [(H+2) x (W+2) x Cin] (0 border branches, 0 TLB misses!).
+ *  - Weights `w8` are packed [9][Cin][8] (100% sequential 32-byte L1d stream!).
+ *  - Peak NEON regs = 14 / 24 caller-saved -> ZERO stp/ldp, ZERO [sp], ZERO stack spills!
  */
+typedef struct {
+    const float *x_chw;
+    float       *x_hwc;
+    uint32_t     Cin, H, W;
+} vae_chw2hwc_ctx_t;
+
+static void vae_chw2hwc_worker(uint32_t r_start, uint32_t r_end, uint32_t tid, void *arg) {
+    (void)tid;
+    const vae_chw2hwc_ctx_t *p = (const vae_chw2hwc_ctx_t *)arg;
+    const uint32_t Cin = p->Cin, H = p->H, W = p->W, Wp = W + 2u;
+    const size_t hw = (size_t)H * W;
+    for (uint32_t r = r_start; r < r_end; ++r) {
+        float *dst_row = p->x_hwc + (size_t)(r + 1u) * Wp * Cin;
+        /* Left & right 1-pixel zero pad */
+        memset(dst_row, 0, (size_t)Cin * sizeof(float));
+        memset(dst_row + (size_t)(W + 1u) * Cin, 0, (size_t)Cin * sizeof(float));
+        for (uint32_t c = 0; c < W; ++c) {
+            float *dp = dst_row + (size_t)(c + 1u) * Cin;
+            const size_t pix = (size_t)r * W + c;
+            for (uint32_t ic = 0; ic < Cin; ++ic) {
+                dp[ic] = p->x_chw[(size_t)ic * hw + pix];
+            }
+        }
+    }
+}
+
+QI_HOT QI_NOINLINE static void vae_conv3_hwc_4x8_leaf(const float *QI_RESTRICT x_r0,
+                                                      const float *QI_RESTRICT x_r1,
+                                                      const float *QI_RESTRICT x_r2,
+                                                      const float *QI_RESTRICT w8,
+                                                      const float *QI_RESTRICT b8,
+                                                      uint32_t Cin,
+                                                      float *QI_RESTRICT out4x8) {
+#if QI_VAE_NEON
+    float32x4_t b_lo = b8 ? vld1q_f32(b8 + 0) : vdupq_n_f32(0.0f);
+    float32x4_t b_hi = b8 ? vld1q_f32(b8 + 4) : vdupq_n_f32(0.0f);
+    float32x4_t a0l = b_lo, a0h = b_hi;
+    float32x4_t a1l = b_lo, a1h = b_hi;
+    float32x4_t a2l = b_lo, a2h = b_hi;
+    float32x4_t a3l = b_lo, a3h = b_hi;
+
+    const size_t c_str = (size_t)Cin;
+    const size_t w_tap_str = (size_t)Cin * 8u;
+    const float *rows[3] = { x_r0, x_r1, x_r2 };
+
+    for (unsigned ky = 0; ky < 3u; ++ky) {
+        const float *xr = rows[ky];
+        for (unsigned kx = 0; kx < 3u; ++kx) {
+            const float *p0 = xr + (size_t)(kx + 0u) * c_str;
+            const float *p1 = xr + (size_t)(kx + 1u) * c_str;
+            const float *p2 = xr + (size_t)(kx + 2u) * c_str;
+            const float *p3 = xr + (size_t)(kx + 3u) * c_str;
+            const float *wk = w8 + (size_t)(ky * 3u + kx) * w_tap_str;
+
+            for (uint32_t ic = 0; ic < Cin; ++ic) {
+                float32x4_t wl = vld1q_f32(wk + 0);
+                float32x4_t wh = vld1q_f32(wk + 4);
+                wk += 8u;
+                float v0 = p0[ic], v1 = p1[ic], v2 = p2[ic], v3 = p3[ic];
+                a0l = vfmaq_n_f32(a0l, wl, v0); a0h = vfmaq_n_f32(a0h, wh, v0);
+                a1l = vfmaq_n_f32(a1l, wl, v1); a1h = vfmaq_n_f32(a1h, wh, v1);
+                a2l = vfmaq_n_f32(a2l, wl, v2); a2h = vfmaq_n_f32(a2h, wh, v2);
+                a3l = vfmaq_n_f32(a3l, wl, v3); a3h = vfmaq_n_f32(a3h, wh, v3);
+            }
+        }
+    }
+
+    vst1q_f32(out4x8 +  0, a0l); vst1q_f32(out4x8 +  4, a0h);
+    vst1q_f32(out4x8 +  8, a1l); vst1q_f32(out4x8 + 12, a1h);
+    vst1q_f32(out4x8 + 16, a2l); vst1q_f32(out4x8 + 20, a2h);
+    vst1q_f32(out4x8 + 24, a3l); vst1q_f32(out4x8 + 28, a3h);
+#else
+    float acc[4][8];
+    for (unsigned p = 0; p < 4u; ++p) {
+        for (unsigned q = 0; q < 8u; ++q) acc[p][q] = b8 ? b8[q] : 0.0f;
+    }
+    const size_t c_str = (size_t)Cin;
+    const size_t w_tap_str = (size_t)Cin * 8u;
+    const float *rows[3] = { x_r0, x_r1, x_r2 };
+    for (unsigned ky = 0; ky < 3u; ++ky) {
+        const float *xr = rows[ky];
+        for (unsigned kx = 0; kx < 3u; ++kx) {
+            const float *p0 = xr + (size_t)(kx + 0u) * c_str;
+            const float *p1 = xr + (size_t)(kx + 1u) * c_str;
+            const float *p2 = xr + (size_t)(kx + 2u) * c_str;
+            const float *p3 = xr + (size_t)(kx + 3u) * c_str;
+            const float *wk = w8 + (size_t)(ky * 3u + kx) * w_tap_str;
+            for (uint32_t ic = 0; ic < Cin; ++ic) {
+                float v0 = p0[ic], v1 = p1[ic], v2 = p2[ic], v3 = p3[ic];
+                for (unsigned q = 0; q < 8u; ++q) {
+                    float wv = wk[q];
+                    acc[0][q] += v0 * wv;
+                    acc[1][q] += v1 * wv;
+                    acc[2][q] += v2 * wv;
+                    acc[3][q] += v3 * wv;
+                }
+                wk += 8u;
+            }
+        }
+    }
+    memcpy(out4x8, acc, sizeof(acc));
+#endif
+}
+
+QI_HOT QI_NOINLINE static void vae_conv3_hwc_1x8_leaf(const float *QI_RESTRICT x_r0,
+                                                      const float *QI_RESTRICT x_r1,
+                                                      const float *QI_RESTRICT x_r2,
+                                                      const float *QI_RESTRICT w8,
+                                                      const float *QI_RESTRICT b8,
+                                                      uint32_t Cin,
+                                                      float *QI_RESTRICT out8) {
+#if QI_VAE_NEON
+    float32x4_t al = b8 ? vld1q_f32(b8 + 0) : vdupq_n_f32(0.0f);
+    float32x4_t ah = b8 ? vld1q_f32(b8 + 4) : vdupq_n_f32(0.0f);
+    const size_t c_str = (size_t)Cin;
+    const size_t w_tap_str = (size_t)Cin * 8u;
+    const float *rows[3] = { x_r0, x_r1, x_r2 };
+    for (unsigned ky = 0; ky < 3u; ++ky) {
+        const float *xr = rows[ky];
+        for (unsigned kx = 0; kx < 3u; ++kx) {
+            const float *p0 = xr + (size_t)kx * c_str;
+            const float *wk = w8 + (size_t)(ky * 3u + kx) * w_tap_str;
+            for (uint32_t ic = 0; ic < Cin; ++ic) {
+                float v0 = p0[ic];
+                al = vfmaq_n_f32(al, vld1q_f32(wk + 0), v0);
+                ah = vfmaq_n_f32(ah, vld1q_f32(wk + 4), v0);
+                wk += 8u;
+            }
+        }
+    }
+    vst1q_f32(out8 + 0, al);
+    vst1q_f32(out8 + 4, ah);
+#else
+    float acc[8];
+    for (unsigned q = 0; q < 8u; ++q) acc[q] = b8 ? b8[q] : 0.0f;
+    const size_t c_str = (size_t)Cin;
+    const size_t w_tap_str = (size_t)Cin * 8u;
+    const float *rows[3] = { x_r0, x_r1, x_r2 };
+    for (unsigned ky = 0; ky < 3u; ++ky) {
+        const float *xr = rows[ky];
+        for (unsigned kx = 0; kx < 3u; ++kx) {
+            const float *p0 = xr + (size_t)kx * c_str;
+            const float *wk = w8 + (size_t)(ky * 3u + kx) * w_tap_str;
+            for (uint32_t ic = 0; ic < Cin; ++ic) {
+                float v0 = p0[ic];
+                for (unsigned q = 0; q < 8u; ++q) acc[q] += v0 * wk[q];
+                wk += 8u;
+            }
+        }
+    }
+    memcpy(out8, acc, sizeof(acc));
+#endif
+}
+
+typedef struct {
+    const float *x_hwc;
+    const float *w_pack; /* [Cout/8][9][Cin][8] */
+    const float *b;
+    uint32_t     Cin, Cout, H, W, n_oc_blks;
+    float       *y;
+} vae_conv3_hwc_ctx_t;
+
+static void vae_conv3_hwc_worker(uint32_t task_start, uint32_t task_end, uint32_t tid, void *arg) {
+    (void)tid;
+    const vae_conv3_hwc_ctx_t *p = (const vae_conv3_hwc_ctx_t *)arg;
+    const uint32_t Cin = p->Cin, H = p->H, W = p->W, Wp = W + 2u;
+    const size_t hw = (size_t)H * W;
+    const size_t row_str = (size_t)Wp * Cin;
+    const size_t w_blk_str = (size_t)9u * Cin * 8u;
+    const uint32_t row_tile = 4u;
+    const uint32_t n_rtiles = (H + row_tile - 1u) / row_tile;
+
+    for (uint32_t task = task_start; task < task_end; ++task) {
+        const uint32_t ob = task / n_rtiles;
+        const uint32_t rt = task % n_rtiles;
+        const uint32_t oc = ob * 8u;
+        const uint32_t r0 = rt * row_tile;
+        uint32_t r1 = r0 + row_tile;
+        if (r1 > H) r1 = H;
+
+        const float *w8 = p->w_pack + (size_t)ob * w_blk_str;
+        const float *b8 = p->b ? (p->b + oc) : NULL;
+
+        for (uint32_t r = r0; r < r1; ++r) {
+            const float *xr0 = p->x_hwc + (size_t)(r + 0u) * row_str;
+            const float *xr1 = p->x_hwc + (size_t)(r + 1u) * row_str;
+            const float *xr2 = p->x_hwc + (size_t)(r + 2u) * row_str;
+
+            uint32_t c = 0;
+            for (; c + 4u <= W; c += 4u) {
+                float out4x8[32];
+                const size_t coff = (size_t)c * Cin;
+                vae_conv3_hwc_4x8_leaf(xr0 + coff, xr1 + coff, xr2 + coff, w8, b8, Cin, out4x8);
+                const size_t y_base = (size_t)r * W + c;
+                for (unsigned q = 0; q < 8u; ++q) {
+                    float *yo = p->y + (size_t)(oc + q) * hw + y_base;
+                    yo[0] = out4x8[0u * 8u + q];
+                    yo[1] = out4x8[1u * 8u + q];
+                    yo[2] = out4x8[2u * 8u + q];
+                    yo[3] = out4x8[3u * 8u + q];
+                }
+            }
+            for (; c < W; ++c) {
+                float out8[8];
+                const size_t coff = (size_t)c * Cin;
+                vae_conv3_hwc_1x8_leaf(xr0 + coff, xr1 + coff, xr2 + coff, w8, b8, Cin, out8);
+                const size_t y_base = (size_t)r * W + c;
+                for (unsigned q = 0; q < 8u; ++q) {
+                    p->y[(size_t)(oc + q) * hw + y_base] = out8[q];
+                }
+            }
+        }
+    }
+}
+
+/* Fallback 3x3 Conv2D worker for small tensors or non-multiple-of-8 Cout (e.g. conv_out Cout=3) */
 static void vae_conv3_worker(uint32_t oc_start, uint32_t oc_end, uint32_t tid, void *arg) {
     (void)tid;
     const vae_conv3_ctx_t *p = (const vae_conv3_ctx_t *)arg;
@@ -132,150 +349,7 @@ static void vae_conv3_worker(uint32_t oc_start, uint32_t oc_end, uint32_t tid, v
     const uint32_t W   = p->W;
     const size_t   hw  = (size_t)H * W;
 
-    uint32_t oc = oc_start;
-    if (H >= 3u && W >= 3u) {
-        for (; oc + 4u <= oc_end; oc += 4u) {
-            float *yo0 = p->y + (size_t)(oc + 0u) * hw;
-            float *yo1 = p->y + (size_t)(oc + 1u) * hw;
-            float *yo2 = p->y + (size_t)(oc + 2u) * hw;
-            float *yo3 = p->y + (size_t)(oc + 3u) * hw;
-            const float b0 = p->b ? p->b[oc + 0u] : 0.0f;
-            const float b1 = p->b ? p->b[oc + 1u] : 0.0f;
-            const float b2 = p->b ? p->b[oc + 2u] : 0.0f;
-            const float b3 = p->b ? p->b[oc + 3u] : 0.0f;
-            const float *w0 = p->w + (size_t)(oc + 0u) * Cin * 9u;
-            const float *w1 = p->w + (size_t)(oc + 1u) * Cin * 9u;
-            const float *w2 = p->w + (size_t)(oc + 2u) * Cin * 9u;
-            const float *w3 = p->w + (size_t)(oc + 3u) * Cin * 9u;
-
-            /* Interior rows [1..H-2]: 4-oc x 8-col register-blocked NEON FMA across all Cin! */
-            for (uint32_t r = 1u; r < H - 1u; ++r) {
-                float *QI_RESTRICT yr0 = yo0 + (size_t)r * W;
-                float *QI_RESTRICT yr1 = yo1 + (size_t)r * W;
-                float *QI_RESTRICT yr2 = yo2 + (size_t)r * W;
-                float *QI_RESTRICT yr3 = yo3 + (size_t)r * W;
-
-                uint32_t c_done = 1u;
-#if QI_VAE_NEON
-                /* 8-pixel strips: 8 float32x4_t accumulators stay 100% in NEON regs across ALL Cin! */
-                for (uint32_t c = 1u; c + 11u <= W; c += 8u) {
-                    float32x4_t a00 = vdupq_n_f32(b0), a01 = vdupq_n_f32(b0);
-                    float32x4_t a10 = vdupq_n_f32(b1), a11 = vdupq_n_f32(b1);
-                    float32x4_t a20 = vdupq_n_f32(b2), a21 = vdupq_n_f32(b2);
-                    float32x4_t a30 = vdupq_n_f32(b3), a31 = vdupq_n_f32(b3);
-
-                    for (uint32_t ic = 0; ic < Cin; ++ic) {
-                        const float *xi = p->x + (size_t)ic * hw;
-                        const float *k0 = w0 + (size_t)ic * 9u;
-                        const float *k1 = w1 + (size_t)ic * 9u;
-                        const float *k2 = w2 + (size_t)ic * 9u;
-                        const float *k3 = w3 + (size_t)ic * 9u;
-
-#define NEON_ROW_3TAP(RPTR, KOFF) do {                                      \
-    float32x4_t va = vld1q_f32((RPTR) + c - 1u);                            \
-    float32x4_t vb = vld1q_f32((RPTR) + c + 3u);                            \
-    float32x4_t vc = vld1q_f32((RPTR) + c + 7u);                            \
-    float32x4_t x1l = vextq_f32(va, vb, 1), x1h = vextq_f32(vb, vc, 1);     \
-    float32x4_t x2l = vextq_f32(va, vb, 2), x2h = vextq_f32(vb, vc, 2);     \
-    a00 = vfmaq_n_f32(a00, va,  k0[(KOFF)+0]); a01 = vfmaq_n_f32(a01, vb,  k0[(KOFF)+0]); \
-    a00 = vfmaq_n_f32(a00, x1l, k0[(KOFF)+1]); a01 = vfmaq_n_f32(a01, x1h, k0[(KOFF)+1]); \
-    a00 = vfmaq_n_f32(a00, x2l, k0[(KOFF)+2]); a01 = vfmaq_n_f32(a01, x2h, k0[(KOFF)+2]); \
-    a10 = vfmaq_n_f32(a10, va,  k1[(KOFF)+0]); a11 = vfmaq_n_f32(a11, vb,  k1[(KOFF)+0]); \
-    a10 = vfmaq_n_f32(a10, x1l, k1[(KOFF)+1]); a11 = vfmaq_n_f32(a11, x1h, k1[(KOFF)+1]); \
-    a10 = vfmaq_n_f32(a10, x2l, k1[(KOFF)+2]); a11 = vfmaq_n_f32(a11, x2h, k1[(KOFF)+2]); \
-    a20 = vfmaq_n_f32(a20, va,  k2[(KOFF)+0]); a21 = vfmaq_n_f32(a21, vb,  k2[(KOFF)+0]); \
-    a20 = vfmaq_n_f32(a20, x1l, k2[(KOFF)+1]); a21 = vfmaq_n_f32(a21, x1h, k2[(KOFF)+1]); \
-    a20 = vfmaq_n_f32(a20, x2l, k2[(KOFF)+2]); a21 = vfmaq_n_f32(a21, x2h, k2[(KOFF)+2]); \
-    a30 = vfmaq_n_f32(a30, va,  k3[(KOFF)+0]); a31 = vfmaq_n_f32(a31, vb,  k3[(KOFF)+0]); \
-    a30 = vfmaq_n_f32(a30, x1l, k3[(KOFF)+1]); a31 = vfmaq_n_f32(a31, x1h, k3[(KOFF)+1]); \
-    a30 = vfmaq_n_f32(a30, x2l, k3[(KOFF)+2]); a31 = vfmaq_n_f32(a31, x2h, k3[(KOFF)+2]); \
-} while (0)
-                        NEON_ROW_3TAP(xi + (size_t)(r - 1u) * W, 0);
-                        NEON_ROW_3TAP(xi + (size_t)r * W,        3);
-                        NEON_ROW_3TAP(xi + (size_t)(r + 1u) * W, 6);
-#undef NEON_ROW_3TAP
-                    }
-
-                    vst1q_f32(yr0 + c, a00); vst1q_f32(yr0 + c + 4u, a01);
-                    vst1q_f32(yr1 + c, a10); vst1q_f32(yr1 + c + 4u, a11);
-                    vst1q_f32(yr2 + c, a20); vst1q_f32(yr2 + c + 4u, a21);
-                    vst1q_f32(yr3 + c, a30); vst1q_f32(yr3 + c + 4u, a31);
-                    c_done = c + 8u;
-                }
-#endif
-                /* Init borders + any remaining interior columns [c_done .. W-2] */
-                yr0[0] = b0; yr1[0] = b1; yr2[0] = b2; yr3[0] = b3;
-                yr0[W-1] = b0; yr1[W-1] = b1; yr2[W-1] = b2; yr3[W-1] = b3;
-                for (uint32_t c = c_done; c < W - 1u; ++c) {
-                    yr0[c] = b0; yr1[c] = b1; yr2[c] = b2; yr3[c] = b3;
-                }
-
-                for (uint32_t ic = 0; ic < Cin; ++ic) {
-                    const float *xi = p->x + (size_t)ic * hw;
-                    const float *QI_RESTRICT r0 = xi + (size_t)(r - 1u) * W;
-                    const float *QI_RESTRICT r1 = xi + (size_t)r * W;
-                    const float *QI_RESTRICT r2 = xi + (size_t)(r + 1u) * W;
-                    const float *k0 = w0 + (size_t)ic * 9u;
-                    const float *k1 = w1 + (size_t)ic * 9u;
-                    const float *k2 = w2 + (size_t)ic * 9u;
-                    const float *k3 = w3 + (size_t)ic * 9u;
-
-                    for (uint32_t c = c_done; c < W - 1u; ++c) {
-                        float x00 = r0[c - 1u], x01 = r0[c], x02 = r0[c + 1u];
-                        float x10 = r1[c - 1u], x11 = r1[c], x12 = r1[c + 1u];
-                        float x20 = r2[c - 1u], x21 = r2[c], x22 = r2[c + 1u];
-                        yr0[c] += x00*k0[0] + x01*k0[1] + x02*k0[2] + x10*k0[3] + x11*k0[4] + x12*k0[5] + x20*k0[6] + x21*k0[7] + x22*k0[8];
-                        yr1[c] += x00*k1[0] + x01*k1[1] + x02*k1[2] + x10*k1[3] + x11*k1[4] + x12*k1[5] + x20*k1[6] + x21*k1[7] + x22*k1[8];
-                        yr2[c] += x00*k2[0] + x01*k2[1] + x02*k2[2] + x10*k2[3] + x11*k2[4] + x12*k2[5] + x20*k2[6] + x21*k2[7] + x22*k2[8];
-                        yr3[c] += x00*k3[0] + x01*k3[1] + x02*k3[2] + x10*k3[3] + x11*k3[4] + x12*k3[5] + x20*k3[6] + x21*k3[7] + x22*k3[8];
-                    }
-                    /* Left & right borders */
-                    yr0[0]   += r0[0]*k0[1] + r0[1]*k0[2] + r1[0]*k0[4] + r1[1]*k0[5] + r2[0]*k0[7] + r2[1]*k0[8];
-                    yr1[0]   += r0[0]*k1[1] + r0[1]*k1[2] + r1[0]*k1[4] + r1[1]*k1[5] + r2[0]*k1[7] + r2[1]*k1[8];
-                    yr2[0]   += r0[0]*k2[1] + r0[1]*k2[2] + r1[0]*k2[4] + r1[1]*k2[5] + r2[0]*k2[7] + r2[1]*k2[8];
-                    yr3[0]   += r0[0]*k3[1] + r0[1]*k3[2] + r1[0]*k3[4] + r1[1]*k3[5] + r2[0]*k3[7] + r2[1]*k3[8];
-                    yr0[W-1] += r0[W-2]*k0[0] + r0[W-1]*k0[1] + r1[W-2]*k0[3] + r1[W-1]*k0[4] + r2[W-2]*k0[6] + r2[W-1]*k0[7];
-                    yr1[W-1] += r0[W-2]*k1[0] + r0[W-1]*k1[1] + r1[W-2]*k1[3] + r1[W-1]*k1[4] + r2[W-2]*k1[6] + r2[W-1]*k1[7];
-                    yr2[W-1] += r0[W-2]*k2[0] + r0[W-1]*k2[1] + r1[W-2]*k2[3] + r1[W-1]*k2[4] + r2[W-2]*k2[6] + r2[W-1]*k2[7];
-                    yr3[W-1] += r0[W-2]*k3[0] + r0[W-1]*k3[1] + r1[W-2]*k3[3] + r1[W-1]*k3[4] + r2[W-2]*k3[6] + r2[W-1]*k3[7];
-                }
-            }
-
-            /* Top (r=0) and bottom (r=H-1) rows for all 4 channels */
-            float *yos[4] = { yo0, yo1, yo2, yo3 };
-            const float bs[4] = { b0, b1, b2, b3 };
-            const float *ws[4] = { w0, w1, w2, w3 };
-            for (uint32_t b_idx = 0; b_idx < 2u; ++b_idx) {
-                uint32_t r = (b_idx == 0u) ? 0u : (H - 1u);
-                for (int q = 0; q < 4; ++q) {
-                    float *yr = yos[q] + (size_t)r * W;
-                    for (uint32_t c = 0; c < W; ++c) yr[c] = bs[q];
-                }
-                for (uint32_t ic = 0; ic < Cin; ++ic) {
-                    const float *xi = p->x + (size_t)ic * hw;
-                    for (uint32_t c = 0; c < W; ++c) {
-                        for (int q = 0; q < 4; ++q) {
-                            const float *k = ws[q] + (size_t)ic * 9u;
-                            float acc = 0.0f;
-                            for (int dr = -1; dr <= 1; ++dr) {
-                                int rr = (int)r + dr;
-                                if (rr < 0 || rr >= (int)H) continue;
-                                for (int dc = -1; dc <= 1; ++dc) {
-                                    int cc = (int)c + dc;
-                                    if (cc < 0 || cc >= (int)W) continue;
-                                    acc += xi[(size_t)rr * W + (size_t)cc] * k[(dr + 1) * 3 + (dc + 1)];
-                                }
-                            }
-                            yos[q][(size_t)r * W + c] += acc;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    /* Remainder output channels (1..3, e.g. final conv_out Cout=3!) */
-    for (; oc < oc_end; ++oc) {
+    for (uint32_t oc = oc_start; oc < oc_end; ++oc) {
         float *yo = p->y + (size_t)oc * hw;
         float bias = p->b ? p->b[oc] : 0.0f;
         for (size_t i = 0; i < hw; ++i) yo[i] = bias;
@@ -342,11 +416,54 @@ static void vae_conv3_worker(uint32_t oc_start, uint32_t oc_end, uint32_t tid, v
 void qi_vae_conv2d_3x3(const float *x, const float *w, const float *b,
                        uint32_t Cin, uint32_t Cout, uint32_t H, uint32_t W,
                        float *y) {
-    vae_conv3_ctx_t ctx = { x, w, b, Cin, Cout, H, W, y };
     int ncpu = qi_bm_online_cpus();
     int res  = qi_bm_os_reserved_cpus(ncpu);
     uint32_t threads = (ncpu > res) ? (uint32_t)(ncpu - res) : 1u;
     if (threads > 8u) threads = 8u;
+
+    /* Fast Zero-Spill HWC-packed path for all major AutoencoderKL layers (Cout % 8 == 0)! */
+    if ((Cout % 8u) == 0u && H >= 4u && W >= 4u && (size_t)Cin * Cout * H * W >= 65536u) {
+        const size_t hwc_elems = (size_t)(H + 2u) * (W + 2u) * Cin;
+        const size_t w_elems   = (size_t)Cout * Cin * 9u;
+        float *x_hwc  = (float *)malloc(hwc_elems * sizeof(float));
+        float *w_pack = (float *)malloc(w_elems * sizeof(float));
+        if (x_hwc && w_pack) {
+            /* Zero top and bottom padded rows */
+            const size_t row_bytes = (size_t)(W + 2u) * Cin * sizeof(float);
+            memset(x_hwc, 0, row_bytes);
+            memset(x_hwc + (size_t)(H + 1u) * (W + 2u) * Cin, 0, row_bytes);
+
+            vae_chw2hwc_ctx_t pctx = { x, x_hwc, Cin, H, W };
+            qi_b3_parallel_for(H, threads, vae_chw2hwc_worker, &pctx);
+
+            /* Pack weights [Cout][Cin][9] -> [Cout/8][9][Cin][8] */
+            const uint32_t n_oc_blks = Cout / 8u;
+            for (uint32_t ob = 0; ob < n_oc_blks; ++ob) {
+                float *wb = w_pack + (size_t)ob * 9u * Cin * 8u;
+                for (unsigned tap = 0; tap < 9u; ++tap) {
+                    float *wt = wb + (size_t)tap * Cin * 8u;
+                    for (uint32_t ic = 0; ic < Cin; ++ic) {
+                        for (unsigned q = 0; q < 8u; ++q) {
+                            wt[(size_t)ic * 8u + q] = w[((size_t)(ob * 8u + q) * Cin + ic) * 9u + tap];
+                        }
+                    }
+                }
+            }
+
+            const uint32_t n_rtiles = (H + 3u) / 4u;
+            const uint32_t total_tasks = n_oc_blks * n_rtiles;
+            vae_conv3_hwc_ctx_t hctx = { x_hwc, w_pack, b, Cin, Cout, H, W, n_oc_blks, y };
+            qi_b3_parallel_for(total_tasks, threads, vae_conv3_hwc_worker, &hctx);
+
+            free(w_pack);
+            free(x_hwc);
+            return;
+        }
+        free(w_pack);
+        free(x_hwc);
+    }
+
+    vae_conv3_ctx_t ctx = { x, w, b, Cin, Cout, H, W, y };
     if (Cout < 4u || (size_t)Cin * Cout * H * W < 65536u) threads = 1u;
     qi_b3_parallel_for(Cout, threads, vae_conv3_worker, &ctx);
 }
