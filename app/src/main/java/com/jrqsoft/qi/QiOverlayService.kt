@@ -117,6 +117,7 @@ class QiOverlayService : Service(), QiEngine.Listener {
 
     private var speechRecognizer: SpeechRecognizer? = null
     private var isListening = false
+    private var lastPartialSpeech: String = ""
     private var isSpeaking = false
     private var isGenerating = false
     @Volatile
@@ -184,11 +185,39 @@ class QiOverlayService : Service(), QiEngine.Listener {
     private fun startForegroundSafe() {
         val notification = buildNotification()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            startForeground(
-                NOTIFICATION_ID,
-                notification,
+            val hasMic = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
+                PackageManager.PERMISSION_GRANTED
+            val fgsType = if (hasMic) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE or
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            } else {
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
-            )
+            }
+            try {
+                startForeground(NOTIFICATION_ID, notification, fgsType)
+            } catch (_: SecurityException) {
+                startForeground(
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+                )
+            }
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val hasMic = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
+                PackageManager.PERMISSION_GRANTED
+            if (hasMic) {
+                try {
+                    startForeground(
+                        NOTIFICATION_ID,
+                        notification,
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                    )
+                } catch (_: SecurityException) {
+                    startForeground(NOTIFICATION_ID, notification)
+                }
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
         } else {
             startForeground(NOTIFICATION_ID, notification)
         }
@@ -1152,9 +1181,24 @@ class QiOverlayService : Service(), QiEngine.Listener {
         sc.postDelayed(doScroll, 80L)
     }
 
+    private fun destroySpeechRecognizerSafe() {
+        try {
+            speechRecognizer?.cancel()
+            speechRecognizer?.destroy()
+        } catch (_: Exception) {
+        }
+        speechRecognizer = null
+    }
+
     private fun toggleVoiceListening() {
         if (isListening) {
+            /* Se o usuário tocar no microfone enquanto está falando e já tem parcial, envia! */
+            val spoken = lastPartialSpeech.trim()
             stopVoiceListening()
+            if (spoken.isNotEmpty()) {
+                etInput?.setText("")
+                submitPrompt(spoken)
+            }
             return
         }
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
@@ -1169,79 +1213,141 @@ class QiOverlayService : Service(), QiEngine.Listener {
         }
 
         engine.stopSpeaking()
-        if (speechRecognizer == null) {
-            speechRecognizer = SpeechRecognizer.createSpeechRecognizer(this).apply {
-                setRecognitionListener(object : RecognitionListener {
-                    override fun onReadyForSpeech(params: Bundle?) {
-                        isListening = true
-                        tvPanelLatency?.text = getString(R.string.badge_listening)
-                        updateMicButtonUi()
-                        updateBubbleVisualState()
-                    }
-
-                    override fun onBeginningOfSpeech() {}
-                    override fun onRmsChanged(rmsdB: Float) {}
-                    override fun onBufferReceived(buffer: ByteArray?) {}
-
-                    override fun onEndOfSpeech() {
-                        isListening = false
-                        updateMicButtonUi()
-                        updateBubbleVisualState()
-                    }
-
-                    override fun onError(error: Int) {
-                        isListening = false
-                        tvPanelLatency?.text = getString(R.string.badge_ready)
-                        updateMicButtonUi()
-                        updateBubbleVisualState()
-                    }
-
-                    override fun onResults(results: Bundle?) {
-                        isListening = false
-                        updateMicButtonUi()
-                        updateBubbleVisualState()
-                        val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                        val spoken = matches?.firstOrNull()?.trim().orEmpty()
-                        if (spoken.isNotEmpty()) {
-                            etInput?.setText("")
-                            submitPrompt(spoken)
-                        }
-                    }
-
-                    override fun onPartialResults(partialResults: Bundle?) {
-                        val partial = partialResults
-                            ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                            ?.firstOrNull()
-                            .orEmpty()
-                        if (partial.isNotEmpty()) {
-                            etInput?.setText(partial)
-                            etInput?.setSelection(partial.length)
-                        }
-                    }
-
-                    override fun onEvent(eventType: Int, params: Bundle?) {}
-                })
-            }
+        /* Garante FGS tipo microphone ativo no Android 14/15 (HyperOS/MIUI silencia mic sem isso!) */
+        if (!isVisionGenerating) {
+            startForegroundSafe()
         }
+
+        /* Sempre recria o SpeechRecognizer para evitar travamento silencioso no MIUI/HyperOS */
+        destroySpeechRecognizerSafe()
+        lastPartialSpeech = ""
+        isListening = true
+        tvPanelLatency?.text = "🎤 Abrindo microfone..."
+        updateMicButtonUi()
+        updateBubbleVisualState()
+
+        val recognizer = try {
+            SpeechRecognizer.createSpeechRecognizer(this)
+        } catch (e: Exception) {
+            isListening = false
+            tvPanelLatency?.text = "🎤 Falha ao abrir voz"
+            updateMicButtonUi()
+            updateBubbleVisualState()
+            return
+        }
+
+        recognizer.setRecognitionListener(object : RecognitionListener {
+            override fun onReadyForSpeech(params: Bundle?) {
+                isListening = true
+                tvPanelLatency?.text = getString(R.string.badge_listening)
+                updateMicButtonUi()
+                updateBubbleVisualState()
+            }
+
+            override fun onBeginningOfSpeech() {
+                tvPanelLatency?.text = "🎤 Ouvindo..."
+            }
+
+            override fun onRmsChanged(rmsdB: Float) {}
+            override fun onBufferReceived(buffer: ByteArray?) {}
+
+            override fun onEndOfSpeech() {
+                isListening = false
+                tvPanelLatency?.text = "🎤 Transcrevendo..."
+                updateMicButtonUi()
+                updateBubbleVisualState()
+            }
+
+            override fun onError(error: Int) {
+                isListening = false
+                updateMicButtonUi()
+                updateBubbleVisualState()
+                destroySpeechRecognizerSafe()
+
+                /* Se já captou texto parcial antes do timeout, usa em vez de jogar fora! */
+                val fallback = lastPartialSpeech.trim()
+                lastPartialSpeech = ""
+                if (fallback.isNotEmpty() &&
+                    (error == SpeechRecognizer.ERROR_NO_MATCH ||
+                        error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT)
+                ) {
+                    etInput?.setText("")
+                    submitPrompt(fallback)
+                    return
+                }
+
+                tvPanelLatency?.text = when (error) {
+                    SpeechRecognizer.ERROR_NO_MATCH,
+                    SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "🎤 Nenhuma fala captada"
+                    SpeechRecognizer.ERROR_AUDIO -> "🎤 Microfone ocupado/sem áudio"
+                    SpeechRecognizer.ERROR_NETWORK,
+                    SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "🎤 Sem rede p/ voz (verifique pacote offline)"
+                    SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "🎤 Sem permissão de microfone"
+                    else -> "🎤 Erro de voz (#$error)"
+                }
+            }
+
+            override fun onResults(results: Bundle?) {
+                isListening = false
+                updateMicButtonUi()
+                updateBubbleVisualState()
+                val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                val spoken = matches?.firstOrNull()?.trim().orEmpty().ifBlank { lastPartialSpeech.trim() }
+                lastPartialSpeech = ""
+                destroySpeechRecognizerSafe()
+                if (spoken.isNotEmpty()) {
+                    etInput?.setText("")
+                    submitPrompt(spoken)
+                } else {
+                    tvPanelLatency?.text = "🎤 Nenhuma fala captada"
+                }
+            }
+
+            override fun onPartialResults(partialResults: Bundle?) {
+                val partial = partialResults
+                    ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                    ?.firstOrNull()
+                    .orEmpty()
+                if (partial.isNotEmpty()) {
+                    lastPartialSpeech = partial
+                    etInput?.setText(partial)
+                    etInput?.setSelection(partial.length)
+                }
+            }
+
+            override fun onEvent(eventType: Int, params: Bundle?) {}
+        })
+        speechRecognizer = recognizer
 
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, packageName)
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             putExtra(RecognizerIntent.EXTRA_LANGUAGE, "pt-BR")
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, "pt-BR")
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 2000L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1500L)
         }
-        speechRecognizer?.startListening(intent)
+        try {
+            recognizer.startListening(intent)
+        } catch (e: Exception) {
+            isListening = false
+            tvPanelLatency?.text = "🎤 Erro ao iniciar voz"
+            updateMicButtonUi()
+            updateBubbleVisualState()
+            destroySpeechRecognizerSafe()
+        }
     }
 
     private fun stopVoiceListening() {
         isListening = false
+        lastPartialSpeech = ""
         try {
             speechRecognizer?.stopListening()
-            speechRecognizer?.cancel()
-            speechRecognizer?.destroy()
         } catch (_: Exception) {
         }
-        speechRecognizer = null
+        destroySpeechRecognizerSafe()
         updateMicButtonUi()
         updateBubbleVisualState()
     }

@@ -143,8 +143,16 @@ Java_com_jrqsoft_qi_QiVisionModule_nativeGenerate3Stage(JNIEnv *env, jclass cls,
     if (rc == 0) {
         snprintf(res, sizeof(res), "0|%.2f|%.2f|%.2f|%.2f",
                  st.total_ms, st.denoise_ms, st.vae_ms, st.text_enc_ms);
+    } else if (rc == -10) {
+        snprintf(res, sizeof(res), "-10|geração cancelada");
+    } else if (rc == -2) {
+        snprintf(res, sizeof(res), "-2|arquivo .tdb3v/.tdb3t não encontrado ou inválido");
+    } else if (rc == -5 || rc == -6 || rc == -7) {
+        snprintf(res, sizeof(res), "%d|formato/versão incompatível no arquivo Base-3", rc);
+    } else if (rc == -3 || rc == -4 || rc == -8) {
+        snprintf(res, sizeof(res), "%d|memória/mmap insuficiente (feche apps pesados)", rc);
     } else {
-        snprintf(res, sizeof(res), "%d|generation failed", rc);
+        snprintf(res, sizeof(res), "%d|falha na geração Base-3 Vision", rc);
     }
 
     if (qwen_path) (*env)->ReleaseStringUTFChars(env, jqwen_path, qwen_path);
