@@ -212,6 +212,8 @@ static size_t qi_canonicalize_prompt(const char *in, size_t in_len, char *out, s
         {"arma 64",  "arm64"},
         {"arme 64",  "arm64"},
         {"aarch 64", "arm64"},
+        {"x86 - 64", "x86_64"},
+        {"x 86 - 64","x86_64"},
         {"x 86 64",  "x86_64"},
         {"x86 64",   "x86_64"},
         {"xis 86 64","x86_64"},

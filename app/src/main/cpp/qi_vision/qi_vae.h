@@ -26,6 +26,11 @@ void qi_vae_silu_inplace(float *x, size_t n);
 void qi_vae_conv2d_3x3(const float *x, const float *w, const float *b,
                        uint32_t Cin, uint32_t Cout, uint32_t H, uint32_t W,
                        float *y);
+/* Native ARMv8.2-A FP16 NEON 3x3 Conv2D (4x16 HWC leaf, zero FP16->FP32 weight unpack).
+ * Returns 1 if executed on native FP16 path, 0 if caller should use FP32 qi_vae_conv2d_3x3. */
+int qi_vae_conv2d_3x3_fp16w(const float *x, const uint16_t *w16, const uint16_t *b16,
+                            uint32_t Cin, uint32_t Cout, uint32_t H, uint32_t W,
+                            float *y);
 void qi_vae_upsample_2x(const float *x, uint32_t C, uint32_t H, uint32_t W,
                         float *y);
 

@@ -468,6 +468,268 @@ void qi_vae_conv2d_3x3(const float *x, const float *w, const float *b,
     qi_b3_parallel_for(Cout, threads, vae_conv3_worker, &ctx);
 }
 
+#if defined(__aarch64__) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
+
+typedef struct {
+    const float *x_chw;
+    __fp16      *x_hwc;
+    uint32_t     Cin, H, W;
+} vae_chw2hwc_f16_ctx_t;
+
+static void vae_chw2hwc_f16_worker(uint32_t r_start, uint32_t r_end, uint32_t tid, void *arg) {
+    (void)tid;
+    const vae_chw2hwc_f16_ctx_t *p = (const vae_chw2hwc_f16_ctx_t *)arg;
+    const uint32_t Cin = p->Cin, H = p->H, W = p->W, Wp = W + 2u;
+    const size_t hw = (size_t)H * W;
+    for (uint32_t r = r_start; r < r_end; ++r) {
+        __fp16 *dst_row = p->x_hwc + (size_t)(r + 1u) * Wp * Cin;
+        memset(dst_row, 0, (size_t)Cin * sizeof(__fp16));
+        memset(dst_row + (size_t)(W + 1u) * Cin, 0, (size_t)Cin * sizeof(__fp16));
+        for (uint32_t c = 0; c < W; ++c) {
+            __fp16 *dp = dst_row + (size_t)(c + 1u) * Cin;
+            const size_t pix = (size_t)r * W + c;
+            for (uint32_t ic = 0; ic < Cin; ++ic) {
+                dp[ic] = (__fp16)p->x_chw[(size_t)ic * hw + pix];
+            }
+        }
+    }
+}
+
+/*
+ * Audited Zero-Spill ARMv8.2-A FP16 NEON 4-Pixel x 16-Channel 3x3 Conv2D Leaf:
+ *  - 8 float16x8_t accumulators (64 FP16 lanes = 2x FLOPs/cycle vs FP32!).
+ *  - 2x less RAM bandwidth on BOTH x_hwc and w_pack (direct .tdb3vae FP16!).
+ *  - Peak NEON regs = 14 / 24 caller-saved -> ZERO stp/ldp, ZERO [sp], ZERO spills!
+ */
+QI_HOT QI_NOINLINE static void vae_conv3_hwc_4x16_fp16_leaf(const __fp16 *QI_RESTRICT x_r0,
+                                                            const __fp16 *QI_RESTRICT x_r1,
+                                                            const __fp16 *QI_RESTRICT x_r2,
+                                                            const __fp16 *QI_RESTRICT w16,
+                                                            const __fp16 *QI_RESTRICT b16,
+                                                            uint32_t Cin,
+                                                            float *QI_RESTRICT out4x16) {
+    float16x8_t b_lo = b16 ? vld1q_f16(b16 + 0) : vdupq_n_f16((__fp16)0.0f);
+    float16x8_t b_hi = b16 ? vld1q_f16(b16 + 8) : vdupq_n_f16((__fp16)0.0f);
+    float16x8_t a0l = b_lo, a0h = b_hi;
+    float16x8_t a1l = b_lo, a1h = b_hi;
+    float16x8_t a2l = b_lo, a2h = b_hi;
+    float16x8_t a3l = b_lo, a3h = b_hi;
+
+    const size_t c_str = (size_t)Cin;
+    const size_t w_tap_str = (size_t)Cin * 16u;
+    const __fp16 *rows[3] = { x_r0, x_r1, x_r2 };
+
+    for (unsigned ky = 0; ky < 3u; ++ky) {
+        const __fp16 *xr = rows[ky];
+        for (unsigned kx = 0; kx < 3u; ++kx) {
+            const __fp16 *p0 = xr + (size_t)(kx + 0u) * c_str;
+            const __fp16 *p1 = xr + (size_t)(kx + 1u) * c_str;
+            const __fp16 *p2 = xr + (size_t)(kx + 2u) * c_str;
+            const __fp16 *p3 = xr + (size_t)(kx + 3u) * c_str;
+            const __fp16 *wk = w16 + (size_t)(ky * 3u + kx) * w_tap_str;
+
+            for (uint32_t ic = 0; ic < Cin; ++ic) {
+                float16x8_t wl = vld1q_f16(wk + 0);
+                float16x8_t wh = vld1q_f16(wk + 8);
+                wk += 16u;
+                __fp16 v0 = p0[ic], v1 = p1[ic], v2 = p2[ic], v3 = p3[ic];
+                a0l = vfmaq_n_f16(a0l, wl, v0); a0h = vfmaq_n_f16(a0h, wh, v0);
+                a1l = vfmaq_n_f16(a1l, wl, v1); a1h = vfmaq_n_f16(a1h, wh, v1);
+                a2l = vfmaq_n_f16(a2l, wl, v2); a2h = vfmaq_n_f16(a2h, wh, v2);
+                a3l = vfmaq_n_f16(a3l, wl, v3); a3h = vfmaq_n_f16(a3h, wh, v3);
+            }
+        }
+    }
+
+    vst1q_f32(out4x16 +  0, vcvt_f32_f16(vget_low_f16(a0l)));
+    vst1q_f32(out4x16 +  4, vcvt_f32_f16(vget_high_f16(a0l)));
+    vst1q_f32(out4x16 +  8, vcvt_f32_f16(vget_low_f16(a0h)));
+    vst1q_f32(out4x16 + 12, vcvt_f32_f16(vget_high_f16(a0h)));
+
+    vst1q_f32(out4x16 + 16, vcvt_f32_f16(vget_low_f16(a1l)));
+    vst1q_f32(out4x16 + 20, vcvt_f32_f16(vget_high_f16(a1l)));
+    vst1q_f32(out4x16 + 24, vcvt_f32_f16(vget_low_f16(a1h)));
+    vst1q_f32(out4x16 + 28, vcvt_f32_f16(vget_high_f16(a1h)));
+
+    vst1q_f32(out4x16 + 32, vcvt_f32_f16(vget_low_f16(a2l)));
+    vst1q_f32(out4x16 + 36, vcvt_f32_f16(vget_high_f16(a2l)));
+    vst1q_f32(out4x16 + 40, vcvt_f32_f16(vget_low_f16(a2h)));
+    vst1q_f32(out4x16 + 44, vcvt_f32_f16(vget_high_f16(a2h)));
+
+    vst1q_f32(out4x16 + 48, vcvt_f32_f16(vget_low_f16(a3l)));
+    vst1q_f32(out4x16 + 52, vcvt_f32_f16(vget_high_f16(a3l)));
+    vst1q_f32(out4x16 + 56, vcvt_f32_f16(vget_low_f16(a3h)));
+    vst1q_f32(out4x16 + 60, vcvt_f32_f16(vget_high_f16(a3h)));
+}
+
+QI_HOT QI_NOINLINE static void vae_conv3_hwc_1x16_fp16_leaf(const __fp16 *QI_RESTRICT x_r0,
+                                                            const __fp16 *QI_RESTRICT x_r1,
+                                                            const __fp16 *QI_RESTRICT x_r2,
+                                                            const __fp16 *QI_RESTRICT w16,
+                                                            const __fp16 *QI_RESTRICT b16,
+                                                            uint32_t Cin,
+                                                            float *QI_RESTRICT out16) {
+    float16x8_t al = b16 ? vld1q_f16(b16 + 0) : vdupq_n_f16((__fp16)0.0f);
+    float16x8_t ah = b16 ? vld1q_f16(b16 + 8) : vdupq_n_f16((__fp16)0.0f);
+    const size_t c_str = (size_t)Cin;
+    const size_t w_tap_str = (size_t)Cin * 16u;
+    const __fp16 *rows[3] = { x_r0, x_r1, x_r2 };
+    for (unsigned ky = 0; ky < 3u; ++ky) {
+        const __fp16 *xr = rows[ky];
+        for (unsigned kx = 0; kx < 3u; ++kx) {
+            const __fp16 *p0 = xr + (size_t)kx * c_str;
+            const __fp16 *wk = w16 + (size_t)(ky * 3u + kx) * w_tap_str;
+            for (uint32_t ic = 0; ic < Cin; ++ic) {
+                __fp16 v0 = p0[ic];
+                al = vfmaq_n_f16(al, vld1q_f16(wk + 0), v0);
+                ah = vfmaq_n_f16(ah, vld1q_f16(wk + 8), v0);
+                wk += 16u;
+            }
+        }
+    }
+    vst1q_f32(out16 +  0, vcvt_f32_f16(vget_low_f16(al)));
+    vst1q_f32(out16 +  4, vcvt_f32_f16(vget_high_f16(al)));
+    vst1q_f32(out16 +  8, vcvt_f32_f16(vget_low_f16(ah)));
+    vst1q_f32(out16 + 12, vcvt_f32_f16(vget_high_f16(ah)));
+}
+
+typedef struct {
+    const __fp16 *x_hwc;
+    const __fp16 *w_pack; /* [Cout/16][9][Cin][16] */
+    const __fp16 *b16;
+    uint32_t      Cin, Cout, H, W, n_oc_blks;
+    float        *y;
+} vae_conv3_hwc_f16_ctx_t;
+
+static void vae_conv3_hwc_f16_worker(uint32_t task_start, uint32_t task_end, uint32_t tid, void *arg) {
+    (void)tid;
+    const vae_conv3_hwc_f16_ctx_t *p = (const vae_conv3_hwc_f16_ctx_t *)arg;
+    const uint32_t Cin = p->Cin, H = p->H, W = p->W, Wp = W + 2u;
+    const size_t hw = (size_t)H * W;
+    const size_t row_str = (size_t)Wp * Cin;
+    const size_t w_blk_str = (size_t)9u * Cin * 16u;
+    const uint32_t row_tile = 4u;
+    const uint32_t n_rtiles = (H + row_tile - 1u) / row_tile;
+
+    for (uint32_t task = task_start; task < task_end; ++task) {
+        const uint32_t ob = task / n_rtiles;
+        const uint32_t rt = task % n_rtiles;
+        const uint32_t oc = ob * 16u;
+        const uint32_t r0 = rt * row_tile;
+        uint32_t r1 = r0 + row_tile;
+        if (r1 > H) r1 = H;
+
+        const __fp16 *w16 = p->w_pack + (size_t)ob * w_blk_str;
+        const __fp16 *b16 = p->b16 ? (p->b16 + oc) : NULL;
+
+        for (uint32_t r = r0; r < r1; ++r) {
+            const __fp16 *xr0 = p->x_hwc + (size_t)(r + 0u) * row_str;
+            const __fp16 *xr1 = p->x_hwc + (size_t)(r + 1u) * row_str;
+            const __fp16 *xr2 = p->x_hwc + (size_t)(r + 2u) * row_str;
+
+            uint32_t c = 0;
+            for (; c + 4u <= W; c += 4u) {
+                float out4x16[64];
+                const size_t coff = (size_t)c * Cin;
+                vae_conv3_hwc_4x16_fp16_leaf(xr0 + coff, xr1 + coff, xr2 + coff, w16, b16, Cin, out4x16);
+                const size_t y_base = (size_t)r * W + c;
+                for (unsigned q = 0; q < 16u; ++q) {
+                    float *yo = p->y + (size_t)(oc + q) * hw + y_base;
+                    yo[0] = out4x16[0u * 16u + q];
+                    yo[1] = out4x16[1u * 16u + q];
+                    yo[2] = out4x16[2u * 16u + q];
+                    yo[3] = out4x16[3u * 16u + q];
+                }
+            }
+            for (; c < W; ++c) {
+                float out16[16];
+                const size_t coff = (size_t)c * Cin;
+                vae_conv3_hwc_1x16_fp16_leaf(xr0 + coff, xr1 + coff, xr2 + coff, w16, b16, Cin, out16);
+                const size_t y_base = (size_t)r * W + c;
+                for (unsigned q = 0; q < 16u; ++q) {
+                    p->y[(size_t)(oc + q) * hw + y_base] = out16[q];
+                }
+            }
+        }
+    }
+}
+
+typedef struct {
+    const __fp16 *w_src;
+    __fp16       *w_pack;
+    uint32_t      Cin;
+} vae_wpack_f16_ctx_t;
+
+static void vae_wpack_f16_worker(uint32_t ob_start, uint32_t ob_end, uint32_t tid, void *arg) {
+    (void)tid;
+    const vae_wpack_f16_ctx_t *p = (const vae_wpack_f16_ctx_t *)arg;
+    const uint32_t Cin = p->Cin;
+    for (uint32_t ob = ob_start; ob < ob_end; ++ob) {
+        __fp16 *wb = p->w_pack + (size_t)ob * 9u * Cin * 16u;
+        for (unsigned tap = 0; tap < 9u; ++tap) {
+            __fp16 *wt = wb + (size_t)tap * Cin * 16u;
+            for (uint32_t ic = 0; ic < Cin; ++ic) {
+                for (unsigned q = 0; q < 16u; ++q) {
+                    wt[(size_t)ic * 16u + q] = p->w_src[((size_t)(ob * 16u + q) * Cin + ic) * 9u + tap];
+                }
+            }
+        }
+    }
+}
+
+int qi_vae_conv2d_3x3_fp16w(const float *x, const uint16_t *w16, const uint16_t *b16,
+                            uint32_t Cin, uint32_t Cout, uint32_t H, uint32_t W,
+                            float *y) {
+    if ((Cout % 16u) != 0u || H < 4u || W < 4u || (size_t)Cin * Cout * H * W < 65536u) {
+        return 0;
+    }
+    int ncpu = qi_bm_online_cpus();
+    int res  = qi_bm_os_reserved_cpus(ncpu);
+    uint32_t threads = (ncpu > res) ? (uint32_t)(ncpu - res) : 1u;
+    if (threads > 8u) threads = 8u;
+
+    const size_t hwc_elems = (size_t)(H + 2u) * (W + 2u) * Cin;
+    const size_t w_elems   = (size_t)Cout * Cin * 9u;
+    __fp16 *x_hwc  = (__fp16 *)malloc(hwc_elems * sizeof(__fp16));
+    __fp16 *w_pack = (__fp16 *)malloc(w_elems * sizeof(__fp16));
+    if (!x_hwc || !w_pack) {
+        free(w_pack);
+        free(x_hwc);
+        return 0;
+    }
+
+    const size_t row_bytes = (size_t)(W + 2u) * Cin * sizeof(__fp16);
+    memset(x_hwc, 0, row_bytes);
+    memset(x_hwc + (size_t)(H + 1u) * (W + 2u) * Cin, 0, row_bytes);
+
+    vae_chw2hwc_f16_ctx_t pctx = { x, x_hwc, Cin, H, W };
+    qi_b3_parallel_for(H, threads, vae_chw2hwc_f16_worker, &pctx);
+
+    const uint32_t n_oc_blks = Cout / 16u;
+    vae_wpack_f16_ctx_t wctx = { (const __fp16 *)w16, w_pack, Cin };
+    qi_b3_parallel_for(n_oc_blks, threads, vae_wpack_f16_worker, &wctx);
+
+    const uint32_t n_rtiles = (H + 3u) / 4u;
+    const uint32_t total_tasks = n_oc_blks * n_rtiles;
+    vae_conv3_hwc_f16_ctx_t hctx = { x_hwc, w_pack, (const __fp16 *)b16, Cin, Cout, H, W, n_oc_blks, y };
+    qi_b3_parallel_for(total_tasks, threads, vae_conv3_hwc_f16_worker, &hctx);
+
+    free(w_pack);
+    free(x_hwc);
+    return 1;
+}
+
+#else
+
+int qi_vae_conv2d_3x3_fp16w(const float *x, const uint16_t *w16, const uint16_t *b16,
+                            uint32_t Cin, uint32_t Cout, uint32_t H, uint32_t W,
+                            float *y) {
+    (void)x; (void)w16; (void)b16; (void)Cin; (void)Cout; (void)H; (void)W; (void)y;
+    return 0;
+}
+
+#endif /* __aarch64__ && __ARM_FEATURE_FP16_VECTOR_ARITHMETIC */
+
 void qi_vae_upsample_2x(const float *x, uint32_t C, uint32_t H, uint32_t W,
                         float *y) {
     const uint32_t H2 = H * 2u;

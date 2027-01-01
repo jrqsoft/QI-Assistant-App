@@ -154,11 +154,21 @@ object QiCertSync {
         engine.ensureInitialized {
             executor.execute {
                 try {
-                    val root = JSONObject(jsonText)
-                    val records = root.optJSONArray("records")
-                        ?: throw IllegalStateException("JSON sem campo 'records'")
-                    val defaultArea = root.optString("area", "Comunidade")
-                    val defaultSub = root.optString("subarea", "Importado")
+                    val trimmed = jsonText.trim()
+                    val records: org.json.JSONArray
+                    val defaultArea: String
+                    val defaultSub: String
+                    if (trimmed.startsWith("[")) {
+                        records = org.json.JSONArray(trimmed)
+                        defaultArea = "Comunidade"
+                        defaultSub = "Importado"
+                    } else {
+                        val root = JSONObject(trimmed)
+                        records = root.optJSONArray("records")
+                            ?: throw IllegalStateException("JSON sem campo 'records'")
+                        defaultArea = root.optString("area", "Comunidade")
+                        defaultSub = root.optString("subarea", "Importado")
+                    }
 
                     var imported = 0
                     for (i in 0 until records.length()) {

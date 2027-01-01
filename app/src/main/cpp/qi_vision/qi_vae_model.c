@@ -175,6 +175,9 @@ static void conv2d_1x1_fp16(const float *x, const uint16_t *w16, const uint16_t 
 static int conv2d_3x3_fp16(const float *x, const uint16_t *w16, const uint16_t *b16,
                            uint32_t Cin, uint32_t Cout, uint32_t H, uint32_t W,
                            float *y) {
+    if (qi_vae_conv2d_3x3_fp16w(x, w16, b16, Cin, Cout, H, W, y)) {
+        return 0;
+    }
     float *wf = unpack_fp16_alloc(w16, (size_t)Cout * Cin * 9u);
     float *bf = b16 ? unpack_fp16_alloc(b16, Cout) : NULL;
     if (!wf || (b16 && !bf)) { free(wf); free(bf); return -1; }
@@ -408,6 +411,88 @@ fail:
     return -2;
 }
 
+typedef struct {
+    const float *Qt, *Kt, *Vt; /* contiguous [N][C] */
+    float       *att_chw;      /* output [C][N] */
+    uint32_t     C;
+    size_t       N;
+    float        scale;
+} vae_mid_attn_ctx_t;
+
+static void vae_mid_attn_worker(uint32_t i_start, uint32_t i_end, uint32_t tid, void *arg) {
+    (void)tid;
+    const vae_mid_attn_ctx_t *p = (const vae_mid_attn_ctx_t *)arg;
+    const uint32_t C = p->C;
+    const size_t N = p->N;
+    const float scale = p->scale;
+
+    float sc_stack[1024];
+    float out_stack[512];
+    float *sc  = (N <= 1024u) ? sc_stack  : (float *)malloc(N * sizeof(float));
+    float *acc = (C <= 512u)  ? out_stack : (float *)malloc((size_t)C * sizeof(float));
+    if (!sc || !acc) {
+        if (sc  != sc_stack)  free(sc);
+        if (acc != out_stack) free(acc);
+        return;
+    }
+
+    for (uint32_t i = i_start; i < i_end; ++i) {
+        const float *qi = p->Qt + (size_t)i * C;
+        float mx = -1e30f;
+        for (size_t j = 0; j < N; ++j) {
+            const float *kj = p->Kt + j * C;
+            uint32_t c = 0;
+            float dot = 0.0f;
+#if QI_VAEM_NEON
+            float32x4_t s0 = vdupq_n_f32(0.0f), s1 = vdupq_n_f32(0.0f);
+            float32x4_t s2 = vdupq_n_f32(0.0f), s3 = vdupq_n_f32(0.0f);
+            for (; c + 16u <= C; c += 16u) {
+                s0 = vfmaq_f32(s0, vld1q_f32(qi + c +  0u), vld1q_f32(kj + c +  0u));
+                s1 = vfmaq_f32(s1, vld1q_f32(qi + c +  4u), vld1q_f32(kj + c +  4u));
+                s2 = vfmaq_f32(s2, vld1q_f32(qi + c +  8u), vld1q_f32(kj + c +  8u));
+                s3 = vfmaq_f32(s3, vld1q_f32(qi + c + 12u), vld1q_f32(kj + c + 12u));
+            }
+            dot = vaddvq_f32(vaddq_f32(vaddq_f32(s0, s1), vaddq_f32(s2, s3)));
+#endif
+            for (; c < C; ++c) dot += qi[c] * kj[c];
+            float v = dot * scale;
+            sc[j] = v;
+            if (v > mx) mx = v;
+        }
+
+        float sum = 0.0f;
+        for (size_t j = 0; j < N; ++j) {
+            float e = expf(sc[j] - mx);
+            sc[j] = e;
+            sum += e;
+        }
+        float inv = 1.0f / sum;
+
+        memset(acc, 0, (size_t)C * sizeof(float));
+        for (size_t j = 0; j < N; ++j) {
+            const float pr = sc[j] * inv;
+            const float *vj = p->Vt + j * C;
+            uint32_t c = 0;
+#if QI_VAEM_NEON
+            for (; c + 16u <= C; c += 16u) {
+                vst1q_f32(acc + c +  0u, vfmaq_n_f32(vld1q_f32(acc + c +  0u), vld1q_f32(vj + c +  0u), pr));
+                vst1q_f32(acc + c +  4u, vfmaq_n_f32(vld1q_f32(acc + c +  4u), vld1q_f32(vj + c +  4u), pr));
+                vst1q_f32(acc + c +  8u, vfmaq_n_f32(vld1q_f32(acc + c +  8u), vld1q_f32(vj + c +  8u), pr));
+                vst1q_f32(acc + c + 12u, vfmaq_n_f32(vld1q_f32(acc + c + 12u), vld1q_f32(vj + c + 12u), pr));
+            }
+#endif
+            for (; c < C; ++c) acc[c] += pr * vj[c];
+        }
+
+        for (uint32_t c = 0; c < C; ++c) {
+            p->att_chw[(size_t)c * N + i] = acc[c];
+        }
+    }
+
+    if (sc  != sc_stack)  free(sc);
+    if (acc != out_stack) free(acc);
+}
+
 static int run_mid_attention(const qi_vae_attn_t *at, float *x,
                              uint32_t H, uint32_t W, uint32_t groups, float eps) {
     const uint32_t C = at->ch;
@@ -416,16 +501,18 @@ static int run_mid_attention(const qi_vae_attn_t *at, float *x,
     float *Q   = (float *)malloc((size_t)C * N * sizeof(float));
     float *K   = (float *)malloc((size_t)C * N * sizeof(float));
     float *V   = (float *)malloc((size_t)C * N * sizeof(float));
+    float *Qt  = (float *)malloc((size_t)C * N * sizeof(float));
+    float *Kt  = (float *)malloc((size_t)C * N * sizeof(float));
+    float *Vt  = (float *)malloc((size_t)C * N * sizeof(float));
     float *att = (float *)malloc((size_t)C * N * sizeof(float));
     float *out = (float *)malloc((size_t)C * N * sizeof(float));
-    float *sc  = (float *)malloc(N * sizeof(float));
-    if (!xn || !Q || !K || !V || !att || !out || !sc) {
-        free(xn); free(Q); free(K); free(V); free(att); free(out); free(sc);
+    if (!xn || !Q || !K || !V || !Qt || !Kt || !Vt || !att || !out) {
+        free(xn); free(Q); free(K); free(V); free(Qt); free(Kt); free(Vt); free(att); free(out);
         return -1;
     }
 
     if (group_norm_fp16(x, at->norm_w, at->norm_b, C, H, W, groups, eps, xn) != 0) {
-        free(xn); free(Q); free(K); free(V); free(att); free(out); free(sc);
+        free(xn); free(Q); free(K); free(V); free(Qt); free(Kt); free(Vt); free(att); free(out);
         return -2;
     }
 
@@ -433,34 +520,33 @@ static int run_mid_attention(const qi_vae_attn_t *at, float *x,
     conv2d_1x1_fp16(xn, at->to_k_w, at->to_k_b, C, C, H, W, K);
     conv2d_1x1_fp16(xn, at->to_v_w, at->to_v_b, C, C, H, W, V);
 
-    /* Single-head spatial self-attention over all H*W tokens */
-    const float scale = 1.0f / sqrtf((float)C);
-    memset(att, 0, (size_t)C * N * sizeof(float));
+    /* Transpose [C][N] -> contiguous [N][C] to eliminate 4 KB channel-stride misses */
     for (size_t i = 0; i < N; ++i) {
-        float mx = -1e30f;
-        for (size_t j = 0; j < N; ++j) {
-            float dot = 0.0f;
-            for (uint32_t c = 0; c < C; ++c) {
-                dot += Q[(size_t)c * N + i] * K[(size_t)c * N + j];
-            }
-            sc[j] = dot * scale;
-            if (sc[j] > mx) mx = sc[j];
-        }
-        float sum = 0.0f;
-        for (size_t j = 0; j < N; ++j) { sc[j] = expf(sc[j] - mx); sum += sc[j]; }
-        float inv = 1.0f / sum;
-        for (size_t j = 0; j < N; ++j) {
-            float p = sc[j] * inv;
-            for (uint32_t c = 0; c < C; ++c) {
-                att[(size_t)c * N + i] += p * V[(size_t)c * N + j];
-            }
+        float *qi = Qt + i * C;
+        float *ki = Kt + i * C;
+        float *vi = Vt + i * C;
+        for (uint32_t c = 0; c < C; ++c) {
+            const size_t idx = (size_t)c * N + i;
+            qi[c] = Q[idx];
+            ki[c] = K[idx];
+            vi[c] = V[idx];
         }
     }
+
+    /* Parallel NEON single-head spatial self-attention over all H*W tokens */
+    int ncpu = qi_bm_online_cpus();
+    int res  = qi_bm_os_reserved_cpus(ncpu);
+    uint32_t threads = (ncpu > res) ? (uint32_t)(ncpu - res) : 1u;
+    if (threads > 8u) threads = 8u;
+    if (N < 16u) threads = 1u;
+
+    vae_mid_attn_ctx_t actx = { Qt, Kt, Vt, att, C, N, 1.0f / sqrtf((float)C) };
+    qi_b3_parallel_for((uint32_t)N, threads, vae_mid_attn_worker, &actx);
 
     conv2d_1x1_fp16(att, at->proj_w, at->proj_b, C, C, H, W, out);
     for (size_t i = 0; i < (size_t)C * N; ++i) x[i] += out[i];
 
-    free(xn); free(Q); free(K); free(V); free(att); free(out); free(sc);
+    free(xn); free(Q); free(K); free(V); free(Qt); free(Kt); free(Vt); free(att); free(out);
     return 0;
 }
 

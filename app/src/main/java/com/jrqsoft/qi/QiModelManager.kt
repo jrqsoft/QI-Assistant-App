@@ -361,7 +361,8 @@ class QiModelManager private constructor(private val appContext: Context) {
                         spec,
                         "🧬 Mapeando .tdb3 em Flash-as-RAM (0 MUL)..."
                     )
-                    val threads = (Runtime.getRuntime().availableProcessors() / 2).coerceIn(2, 4)
+                    val availCpus = Runtime.getRuntime().availableProcessors()
+                    val threads = if (availCpus >= 4) (availCpus - 2).coerceIn(2, 6) else availCpus.coerceAtLeast(1)
                     val ctx = spec.ctxSize.coerceIn(512, 1024)
                     val loaded = engine.nativeLoadBase3Model(tdb3.absolutePath, ctx, threads)
                     if (!loaded) {
