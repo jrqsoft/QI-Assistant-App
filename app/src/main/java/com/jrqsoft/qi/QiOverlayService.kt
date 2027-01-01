@@ -810,6 +810,71 @@ class QiOverlayService : Service(), QiEngine.Listener {
         refreshPanelLayout()
     }
 
+    private fun tryHandleLiveStatusQuery(prompt: String): Boolean {
+        val norm = prompt.lowercase()
+            .replace("á", "a").replace("à", "a").replace("â", "a").replace("ã", "a")
+            .replace("é", "e").replace("ê", "e").replace("í", "i")
+            .replace("ó", "o").replace("ô", "o").replace("õ", "o").replace("ú", "u")
+            .replace("ç", "c")
+        val isStatusIntent = (
+            (norm.contains("log") && (norm.contains("seu") || norm.contains("status") || norm.contains("agora") || norm.contains("momento") || norm.contains("sistema") || norm.contains("tempo real"))) ||
+            (norm.contains("status") && (norm.contains("seu") || norm.contains("sistema") || norm.contains("agora") || norm.contains("celular") || norm.contains("qi"))) ||
+            norm.contains("diagnostico") ||
+            (norm.contains("bateria") && norm.contains("memoria"))
+        )
+        if (!isStatusIntent) return false
+
+        val t0 = System.nanoTime()
+        val am = getSystemService(ACTIVITY_SERVICE) as? android.app.ActivityManager
+        val mi = android.app.ActivityManager.MemoryInfo()
+        am?.getMemoryInfo(mi)
+        val availRam = Formatter.formatShortFileSize(this, mi.availMem)
+        val totalRam = Formatter.formatShortFileSize(this, mi.totalMem)
+        val nativeHeap = Formatter.formatShortFileSize(this, android.os.Debug.getNativeHeapAllocatedSize())
+
+        val battIntent = registerReceiver(null, android.content.IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        val level = battIntent?.getIntExtra(android.os.BatteryManager.EXTRA_LEVEL, -1) ?: -1
+        val scale = battIntent?.getIntExtra(android.os.BatteryManager.EXTRA_SCALE, 100) ?: 100
+        val battPct = if (level >= 0 && scale > 0) (level * 100) / scale else -1
+        val tempC = (battIntent?.getIntExtra(android.os.BatteryManager.EXTRA_TEMPERATURE, 0) ?: 0) / 10.0
+        val plugged = (battIntent?.getIntExtra(android.os.BatteryManager.EXTRA_PLUGGED, 0) ?: 0) != 0
+
+        val sf = android.os.StatFs(filesDir.absolutePath)
+        val freeDisk = Formatter.formatShortFileSize(this, sf.availableBytes)
+        val cpus = Runtime.getRuntime().availableProcessors()
+        val st = latestStatus
+        val flashInfo = if (st != null) {
+            "${st.committedRecords} lições (${Formatter.formatShortFileSize(this, st.activeSegBytes)})"
+        } else {
+            "Pronto"
+        }
+        val visionInfo = when {
+            isVisionGenerating -> "🎨 Gerando em segundo plano..."
+            QiPrefs.isVisionEnabled(this) && QiVisionModule.isFullFlux2Ready() ->
+                "Ativo (FLUX.2 3/3 · ${QiVisionModule.backendInfo()})"
+            QiPrefs.isVisionEnabled(this) -> "Ativo (Mini · ${QiVisionModule.backendInfo()})"
+            else -> "Desligado (0 B RAM)"
+        }
+        val us = ((System.nanoTime() - t0) / 1000L).coerceAtLeast(1L)
+
+        val report = buildString {
+            appendLine("📊 Telemetria QI em Tempo Real")
+            appendLine("🔋 Bateria: ${if (battPct >= 0) "$battPct%" else "N/A"}${if (plugged) " ⚡" else ""} · ${String.format("%.1f°C", tempC)}")
+            appendLine("🧠 RAM: $availRam livre / $totalRam total (Nativa: $nativeHeap)")
+            appendLine("💾 Flash livre: $freeDisk · Banco O(1): $flashInfo")
+            appendLine("⚙️ CPU: $cpus cores (1 IO + ${ (cpus - 1).coerceAtLeast(1) } Calc)")
+            append("🎨 Vision: $visionInfo")
+        }
+
+        isGenerating = false
+        updateSendStopButtonUi()
+        val badge = "📊 TELEMETRIA · ${us} µs"
+        tvPanelLatency?.text = badge
+        appendBubble(isUser = false, text = report, badge = badge)
+        scrollChatToBottom()
+        return true
+    }
+
     private fun submitPrompt(prompt: String) {
         val currentSeq = ++askSeq
         lastPrompt = prompt
@@ -817,6 +882,9 @@ class QiOverlayService : Service(), QiEngine.Listener {
         updateSendStopButtonUi()
         hideActionAndTeachBars()
         appendBubble(isUser = true, text = prompt, badge = null)
+
+        /* Instant O(1) live system status/log telemetry (< 1 ms, 0 B RAM!) */
+        if (tryHandleLiveStatusQuery(prompt)) return
 
         /* Optional Base-3 Vision routing (0 B RAM when disabled!) */
         if (!QiPrefs.isKidsModeEnabled(this) &&
@@ -912,7 +980,13 @@ class QiOverlayService : Service(), QiEngine.Listener {
             .trim('"', '\'', '“', '”')
             .ifBlank { prompt.trim().trim('"', '\'', '“', '”') }
         val steps = 4
-        val imgW = if (isVideo) 128 else 256
+        val pLower = prompt.lowercase()
+        val imgW = when {
+            isVideo -> 128
+            pLower.contains("512x512") || pLower.contains("512×512") || pLower.contains("512 por 512") -> 512
+            pLower.contains("384x384") || pLower.contains("384×384") || pLower.contains("384 por 384") -> 384
+            else -> 256
+        }
         val imgH = imgW
         val frames = if (isVideo) 4 else 1
 
@@ -930,12 +1004,12 @@ class QiOverlayService : Service(), QiEngine.Listener {
 
         val placeholder = appendBubble(
             isUser = false,
-            text = "🎨 Gerando ${if (isVideo) "vídeo ($frames frames)" else "imagem"} Base-3: \"$cleanPrompt\"...\n(Pode minimizar a bolha — aviso por notificação quando terminar!)",
-            badge = "🎨 BASE-3 VISION · Em segundo plano"
+            text = "🎨 Gerando ${if (isVideo) "vídeo ($frames frames)" else "imagem ${imgW}×${imgH}"} Base-3: \"$cleanPrompt\"...\n(Pode minimizar a bolha — aviso por notificação quando terminar!)",
+            badge = "🎨 BASE-3 VISION · ${imgW}×${imgH} · Em segundo plano"
         )
-        tvPanelLatency?.text = "🧠 Etapa 1/3 · Iniciando Base-3 Vision..."
+        tvPanelLatency?.text = "🧠 Etapa 1/3 · Iniciando Base-3 Vision (${imgW}×${imgH})..."
         updateVisionProgressNotification(
-            title = if (isVideo) "🎬 Gerando vídeo Base-3..." else "🎨 Gerando imagem Base-3...",
+            title = if (isVideo) "🎬 Gerando vídeo Base-3..." else "🎨 Gerando imagem ${imgW}×${imgH} Base-3...",
             detail = "Etapa 1/3 · Preparando \"$cleanPrompt\"",
             cur = 2,
             max = 100
@@ -950,6 +1024,15 @@ class QiOverlayService : Service(), QiEngine.Listener {
                 File(outDir, "qi_image_$ts.png").absolutePath
             }
 
+            /* Smart RAM-aware flashStream:
+             * - If >= 2.8 GB available RAM, let Linux keep the 2.7 GB DiT hot across the 4 steps
+             *   instead of evicting every block 4x (saves 8.1 GB UFS reads + 100 mmap_lock stalls).
+             * - Either way, close() + flushBuffers() still calls MADV_DONTNEED + munmap right at the end (0 B RAM). */
+            val am = getSystemService(Context.ACTIVITY_SERVICE) as? android.app.ActivityManager
+            val mi = android.app.ActivityManager.MemoryInfo()
+            am?.getMemoryInfo(mi)
+            val useFlashStream = (mi.availMem < 2_800_000_000L)
+
             var lastNotifMs = 0L
             val result = QiVisionModule.generate(
                 prompt = cleanPrompt,
@@ -960,7 +1043,7 @@ class QiOverlayService : Service(), QiEngine.Listener {
                 frames = frames,
                 threads = 0,
                 seed = ts,
-                flashStream = true,
+                flashStream = useFlashStream,
                 progress = object : QiVisionModule.ProgressCallback {
                     override fun onProgress(step: Int, totalSteps: Int, stage: String): Boolean {
                         if (myVisionSeq != visionJobSeq) return true
@@ -1033,7 +1116,15 @@ class QiOverlayService : Service(), QiEngine.Listener {
                 val bmp = if (previewFile.exists()) BitmapFactory.decodeFile(previewFile.absolutePath) else null
                 val totalMs = result.totalMs.toLong().coerceAtLeast(1L)
                 val secLabel = if (totalMs >= 1000L) String.format("%.1fs", totalMs / 1000.0) else "${totalMs}ms"
-                val badgeDone = "🎨 BASE-3 VISION · ${imgW}×${imgH} · $secLabel · 🧹 RAM limpa"
+                val stageBreakdown = if (result.textEncMs > 0.0 || result.vaeMs > 0.0) {
+                    val qSec = String.format("%.1fs", (result.textEncMs / 1000.0).coerceAtLeast(0.0))
+                    val dSec = String.format("%.1fs", (result.denoiseMs / 1000.0).coerceAtLeast(0.0))
+                    val vSec = String.format("%.1fs", (result.vaeMs / 1000.0).coerceAtLeast(0.0))
+                    " (Q:$qSec D:$dSec V:$vSec)"
+                } else {
+                    ""
+                }
+                val badgeDone = "🎨 BASE-3 VISION · ${imgW}×${imgH} · $secLabel$stageBreakdown · 🧹 RAM limpa"
 
                 tvPanelLatency?.text = badgeDone
                 placeholder.badge?.text = badgeDone

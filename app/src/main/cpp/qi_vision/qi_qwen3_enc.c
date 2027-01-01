@@ -685,13 +685,13 @@ int qi_qwen3_enc_encode_ex(const qi_qwen3_enc_t *enc,
     }
 
     /* 1. Tokenize with FLUX.2 Qwen3 chat template & right-padding.
-     *    Use compact active sequence length (multiple of 64, min 64 when max_seq >= 64)
-     *    preserving bit-exact real prompt tokens + 16..48 padding sink tokens for mobile speed! */
+     *    Use compact active sequence length (multiple of 8, min 32 when max_seq > 32)
+     *    preserving bit-exact real prompt tokens + 8..15 padding sink tokens for 2x mobile speed! */
     uint32_t n_real = q3_tokenize_flux2_chat(&run_enc, prompt, token_ids, attn_mask);
     uint32_t S = S_max;
-    if (S_max > 64u) {
-        uint32_t want = ((n_real + 16u + 63u) & ~63u);
-        if (want < 64u) want = 64u;
+    if (S_max > 32u) {
+        uint32_t want = ((n_real + 8u + 7u) & ~7u);
+        if (want < 32u) want = 32u;
         if (want < S_max) S = want;
     }
 

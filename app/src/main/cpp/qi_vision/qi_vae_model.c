@@ -43,11 +43,36 @@ static inline size_t align_up_v(size_t v, size_t a) {
     return (v + a - 1u) & ~(a - 1u);
 }
 
+#if defined(__aarch64__) && defined(__ARM_FP16_FORMAT_IEEE)
+static inline float fast_f16_to_f32(uint16_t h) {
+    __fp16 f16;
+    memcpy(&f16, &h, sizeof(f16));
+    return (float)f16;
+}
+#else
+static float g_f16_lut[65536];
+static int   g_f16_lut_ready = 0;
+
+static void ensure_f16_lut(void) {
+    if (!g_f16_lut_ready) {
+        for (uint32_t i = 0; i < 65536u; ++i) g_f16_lut[i] = qi_fp16_to_fp32((uint16_t)i);
+        g_f16_lut_ready = 1;
+    }
+}
+
+static inline float fast_f16_to_f32(uint16_t h) {
+    return g_f16_lut[h];
+}
+#endif
+
 static float *unpack_fp16_alloc(const uint16_t *src, size_t n) {
     if (!src) return NULL;
+#if !(defined(__aarch64__) && defined(__ARM_FP16_FORMAT_IEEE))
+    ensure_f16_lut();
+#endif
     float *dst = (float *)malloc(n * sizeof(float));
     if (!dst) return NULL;
-    for (size_t i = 0; i < n; ++i) dst[i] = qi_fp16_to_fp32(src[i]);
+    for (size_t i = 0; i < n; ++i) dst[i] = fast_f16_to_f32(src[i]);
     return dst;
 }
 
@@ -65,10 +90,10 @@ static void vae_conv1_worker(uint32_t oc_start, uint32_t oc_end, uint32_t tid, v
     const size_t hw = (size_t)p->H * p->W;
     for (uint32_t oc = oc_start; oc < oc_end; ++oc) {
         float *yo = p->y + (size_t)oc * hw;
-        float bias = p->b16 ? qi_fp16_to_fp32(p->b16[oc]) : 0.0f;
+        float bias = p->b16 ? fast_f16_to_f32(p->b16[oc]) : 0.0f;
         for (size_t i = 0; i < hw; ++i) yo[i] = bias;
         for (uint32_t ic = 0; ic < p->Cin; ++ic) {
-            float w = qi_fp16_to_fp32(p->w16[(size_t)oc * p->Cin + ic]);
+            float w = fast_f16_to_f32(p->w16[(size_t)oc * p->Cin + ic]);
             const float *xi = p->x + (size_t)ic * hw;
             for (size_t i = 0; i < hw; ++i) yo[i] += xi[i] * w;
         }
@@ -78,6 +103,9 @@ static void vae_conv1_worker(uint32_t oc_start, uint32_t oc_end, uint32_t tid, v
 static void conv2d_1x1_fp16(const float *x, const uint16_t *w16, const uint16_t *b16,
                             uint32_t Cin, uint32_t Cout, uint32_t H, uint32_t W,
                             float *y) {
+#if !(defined(__aarch64__) && defined(__ARM_FP16_FORMAT_IEEE))
+    ensure_f16_lut();
+#endif
     vae_conv1_ctx_t ctx = { x, w16, b16, Cin, Cout, H, W, y };
     int ncpu = qi_bm_online_cpus();
     int res  = qi_bm_os_reserved_cpus(ncpu);
