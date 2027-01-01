@@ -11,6 +11,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.graphics.BitmapFactory
 import android.graphics.PixelFormat
 import android.os.Build
 import android.os.Bundle
@@ -34,6 +35,7 @@ import android.view.inputmethod.EditorInfo
 import android.widget.Button
 import android.widget.EditText
 import android.widget.ImageButton
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.ScrollView
@@ -41,6 +43,7 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
+import java.io.File
 import kotlin.math.abs
 
 /**
@@ -471,6 +474,7 @@ class QiOverlayService : Service(), QiEngine.Listener {
         }
         btnCloseService.setOnClickListener {
             engine.cancelActiveGeneration()
+            QiVisionModule.cancel()
             stopSelf()
         }
 
@@ -486,6 +490,7 @@ class QiOverlayService : Service(), QiEngine.Listener {
         btnSend.setOnClickListener {
             if (isGenerating) {
                 engine.cancelActiveGeneration()
+                QiVisionModule.cancel()
                 isGenerating = false
                 updateSendStopButtonUi()
                 tvPanelLatency?.text = "⏹️ Interrompido"
@@ -504,6 +509,7 @@ class QiOverlayService : Service(), QiEngine.Listener {
             ) {
                 if (isGenerating) {
                     engine.cancelActiveGeneration()
+                    QiVisionModule.cancel()
                     isGenerating = false
                     updateSendStopButtonUi()
                 }
@@ -600,6 +606,7 @@ class QiOverlayService : Service(), QiEngine.Listener {
     }
 
     private data class ChatBubbleViews(
+        val wrapper: LinearLayout?,
         val badge: TextView?,
         val body: TextView,
         val stamp: TextView?
@@ -690,6 +697,18 @@ class QiOverlayService : Service(), QiEngine.Listener {
         hideActionAndTeachBars()
         appendBubble(isUser = true, text = prompt, badge = null)
 
+        /* Optional Base-3 Vision routing (0 B RAM when disabled!) */
+        if (!QiPrefs.isKidsModeEnabled(this) &&
+            QiPrefs.isVisionEnabled(this) &&
+            QiVisionModule.ensureEnabledFromPrefs(this)
+        ) {
+            val intent = QiVisionModule.detectIntent(prompt)
+            if (intent != QiVisionModule.INTENT_NONE) {
+                runVisionGeneration(prompt, intent, currentSeq)
+                return
+            }
+        }
+
         val placeholder = appendBubble(isUser = false, text = "Consultando Flash O(1)...", badge = "⏳ QI")
         activeStreamTextView = placeholder.body
 
@@ -765,8 +784,144 @@ class QiOverlayService : Service(), QiEngine.Listener {
         )
     }
 
+    private fun runVisionGeneration(prompt: String, intent: Int, currentSeq: Long) {
+        val isVideo = (intent == QiVisionModule.INTENT_VIDEO)
+        val cleanPrompt = QiVisionModule.extractCleanPrompt(prompt).ifBlank { prompt }
+        val steps = 4
+        val imgW = if (isVideo) 128 else 256
+        val imgH = if (isVideo) 128 else 256
+        val frames = if (isVideo) 4 else 1
+
+        /* Expand chat panel height slightly so inline image + Download button fit cleanly */
+        if (!isExpanded) {
+            scrollChat?.layoutParams = scrollChat?.layoutParams?.apply { this.height = dp(260) }
+            refreshPanelLayout()
+        }
+
+        val placeholder = appendBubble(
+            isUser = false,
+            text = "🎨 Gerando ${if (isVideo) "vídeo ($frames frames)" else "imagem"} Base-3: \"$cleanPrompt\"...",
+            badge = "🎨 BASE-3 VISION · Flash-as-RAM"
+        )
+        tvPanelLatency?.text = "🎨 Base-3 Vision · 0/$steps"
+
+        Thread {
+            val ts = System.currentTimeMillis()
+            val outDir = QiVisionModule.outputDir(this)
+            val targetPath = if (isVideo) {
+                File(outDir, "qi_video_$ts").absolutePath
+            } else {
+                File(outDir, "qi_image_$ts.png").absolutePath
+            }
+
+            val result = QiVisionModule.generate(
+                prompt = cleanPrompt,
+                outputPath = targetPath,
+                width = imgW,
+                height = imgH,
+                steps = steps,
+                frames = frames,
+                threads = 0,
+                seed = ts,
+                flashStream = true,
+                progress = object : QiVisionModule.ProgressCallback {
+                    override fun onProgress(step: Int, totalSteps: Int, stage: String): Boolean {
+                        if (currentSeq != askSeq) return true
+                        mainHandler.post {
+                            if (currentSeq != askSeq) return@post
+                            val msg = "🎨 Base-3 Vision · Passo $step/$totalSteps"
+                            tvPanelLatency?.text = msg
+                            placeholder.badge?.text = msg
+                        }
+                        return false
+                    }
+                }
+            )
+
+            mainHandler.post {
+                if (currentSeq != askSeq) return@post
+                isGenerating = false
+                updateSendStopButtonUi()
+
+                if (!result.ok) {
+                    placeholder.badge?.text = "⚠️ BASE-3 VISION"
+                    placeholder.badge?.setTextColor(ContextCompat.getColor(this, R.color.qi_amber))
+                    placeholder.body.text = "Não foi possível gerar: ${result.error ?: "erro interno"}"
+                    tvPanelLatency?.text = "⚠️ Vision falhou"
+                    scrollChatToBottom()
+                    return@post
+                }
+
+                val previewFile = if (isVideo) File("${targetPath}_000.png") else File(targetPath)
+                val bmp = if (previewFile.exists()) BitmapFactory.decodeFile(previewFile.absolutePath) else null
+                val totalMs = result.totalMs.toLong().coerceAtLeast(1L)
+                val badgeDone = "🎨 BASE-3 VISION · ${imgW}×${imgH} · ${totalMs} ms"
+
+                tvPanelLatency?.text = badgeDone
+                placeholder.badge?.text = badgeDone
+                placeholder.badge?.setTextColor(ContextCompat.getColor(this, R.color.qi_emerald))
+                placeholder.body.text = if (isVideo) {
+                    "Pronto! $frames frames gerados ($cleanPrompt)."
+                } else {
+                    "Pronto! \"$cleanPrompt\""
+                }
+
+                val wrapper = placeholder.wrapper
+                if (wrapper != null && bmp != null) {
+                    val iv = ImageView(this).apply {
+                        setImageBitmap(bmp)
+                        adjustViewBounds = true
+                        scaleType = ImageView.ScaleType.FIT_CENTER
+                        layoutParams = LinearLayout.LayoutParams(dp(230), dp(230)).apply {
+                            topMargin = dp(8)
+                        }
+                    }
+                    wrapper.addView(iv)
+
+                    val btnDownload = Button(this).apply {
+                        text = "💾 Baixar / Salvar na Galeria"
+                        isAllCaps = false
+                        textSize = 12f
+                        setTextColor(0xFFFFFFFF.toInt())
+                        setBackgroundResource(R.drawable.bg_btn_emerald)
+                        layoutParams = LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.MATCH_PARENT,
+                            dp(36)
+                        ).apply {
+                            topMargin = dp(8)
+                        }
+                        setOnClickListener {
+                            val saved = QiVisionModule.saveImageToGallery(
+                                this@QiOverlayService,
+                                previewFile,
+                                "qi_vision_$ts.png"
+                            )
+                            if (saved != null) {
+                                text = "✅ Salvo em $saved"
+                                isEnabled = false
+                                Toast.makeText(
+                                    this@QiOverlayService,
+                                    "📸 Imagem salva na Galeria ($saved)!",
+                                    Toast.LENGTH_LONG
+                                ).show()
+                            } else {
+                                Toast.makeText(
+                                    this@QiOverlayService,
+                                    "Erro ao salvar imagem na Galeria.",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                        }
+                    }
+                    wrapper.addView(btnDownload)
+                }
+                scrollChatToBottom()
+            }
+        }.start()
+    }
+
     private fun appendBubble(isUser: Boolean, text: String, badge: String?): ChatBubbleViews {
-        val container = chatContainer ?: return ChatBubbleViews(null, TextView(this), null)
+        val container = chatContainer ?: return ChatBubbleViews(null, null, TextView(this), null)
         val wrapper = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             val lp = LinearLayout.LayoutParams(
@@ -816,7 +971,7 @@ class QiOverlayService : Service(), QiEngine.Listener {
 
         container.addView(wrapper)
         scrollChatToBottom()
-        return ChatBubbleViews(tvBadge, tvBody, tvStamp)
+        return ChatBubbleViews(wrapper, tvBadge, tvBody, tvStamp)
     }
 
     private fun appendSystemBadge(text: String) {

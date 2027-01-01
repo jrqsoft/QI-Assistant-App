@@ -9,6 +9,7 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.OpenableColumns
 import android.provider.Settings
 import android.text.InputType
 import android.text.format.Formatter
@@ -26,6 +27,7 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import java.io.File
+import java.io.FileOutputStream
 
 /**
  * Dashboard principal do QI Assistant App v0.2.5:
@@ -90,6 +92,13 @@ class MainActivity : AppCompatActivity(), QiEngine.Listener, QiModelManager.List
     private lateinit var etLoyalUrl: EditText
     private lateinit var btnSaveLoyalUrl: Button
 
+    // Optional Base-3 Vision module card
+    private lateinit var switchVisionEnabled: Switch
+    private lateinit var tvVisionStatus: TextView
+    private lateinit var btnVisionCreateMini: Button
+    private lateinit var btnVisionImport: Button
+    private lateinit var btnVisionDelete: Button
+
     private var currentModels: List<QiModelSpec> = emptyList()
     private var selectedModel: QiModelSpec? = null
     private var isDownloadingNow: Boolean = false
@@ -97,6 +106,12 @@ class MainActivity : AppCompatActivity(), QiEngine.Listener, QiModelManager.List
     private val permissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
             refreshPermissionsUi()
+        }
+
+    private val importVisionLauncher =
+        registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
+            if (uri == null) return@registerForActivityResult
+            importVisionFileFromUri(uri)
         }
 
     private val importJsonLauncher =
@@ -213,6 +228,14 @@ class MainActivity : AppCompatActivity(), QiEngine.Listener, QiModelManager.List
         switchAutoBoot.isChecked = QiPrefs.isAutoStartOnBoot(this)
         etLoyalUrl.setText(QiPrefs.getLoyalUrl(this))
         sbRamCeiling.progress = ramMbToSeekProgress(QiPrefs.getRamCeilingMb(this))
+
+        switchVisionEnabled = findViewById(R.id.switch_vision_enabled)
+        tvVisionStatus = findViewById(R.id.tv_vision_status)
+        btnVisionCreateMini = findViewById(R.id.btn_vision_create_mini)
+        btnVisionImport = findViewById(R.id.btn_vision_import)
+        btnVisionDelete = findViewById(R.id.btn_vision_delete)
+        switchVisionEnabled.isChecked = QiPrefs.isVisionEnabled(this)
+        refreshVisionUi()
     }
 
     private fun setupListeners() {
@@ -420,6 +443,159 @@ class MainActivity : AppCompatActivity(), QiEngine.Listener, QiModelManager.List
             QiPrefs.setLoyalUrl(this, url)
             Toast.makeText(this, R.string.toast_url_saved, Toast.LENGTH_SHORT).show()
         }
+
+        switchVisionEnabled.setOnCheckedChangeListener { _, checked ->
+            if (checked && QiPrefs.isKidsModeEnabled(this)) {
+                switchVisionEnabled.isChecked = false
+                Toast.makeText(this, "Modo Infantil bloqueia geração de imagem.", Toast.LENGTH_SHORT).show()
+                return@setOnCheckedChangeListener
+            }
+            QiPrefs.setVisionEnabled(this, checked)
+            if (checked) {
+                val ok = QiVisionModule.ensureEnabledFromPrefs(this)
+                if (!ok) {
+                    Toast.makeText(
+                        this,
+                        "Módulo ativado! Clique em \"Criar Mini Base-3\" ou \"Importar .tdb3v\" abaixo.",
+                        Toast.LENGTH_LONG
+                    ).show()
+                } else {
+                    Toast.makeText(this, "📸 Base-3 Vision pronto no chat da QIzinha!", Toast.LENGTH_SHORT).show()
+                }
+            } else {
+                QiVisionModule.disable()
+            }
+            refreshVisionUi()
+        }
+
+        btnVisionCreateMini.setOnClickListener {
+            btnVisionCreateMini.isEnabled = false
+            tvVisionStatus.text = "⏳ Criando arquivo Flash-as-RAM Mini Base-3 (B3-9)..."
+            Thread {
+                val dst = QiVisionModule.defaultMiniModelFile(this)
+                val ok = QiVisionModule.createPresetOnDevice(dst.absolutePath, "mini", compactB39 = true, seed = 42L)
+                runOnUiThread {
+                    btnVisionCreateMini.isEnabled = true
+                    if (ok && dst.exists()) {
+                        QiPrefs.setVisionDitPath(this, dst.absolutePath)
+                        QiPrefs.setVisionEnabled(this, true)
+                        switchVisionEnabled.isChecked = true
+                        QiVisionModule.ensureEnabledFromPrefs(this)
+                        Toast.makeText(this, "⚡ Base-3 Vision Mini pronto! Digite \"gera uma imagem de ...\" no chat.", Toast.LENGTH_LONG).show()
+                    } else {
+                        Toast.makeText(this, "Falha ao criar .tdb3v no aparelho.", Toast.LENGTH_LONG).show()
+                    }
+                    refreshVisionUi()
+                }
+            }.start()
+        }
+
+        btnVisionImport.setOnClickListener {
+            importVisionLauncher.launch(arrayOf("*/*"))
+        }
+
+        btnVisionDelete.setOnClickListener {
+            val ditPath = QiPrefs.getVisionDitPath(this)
+            val vaePath = QiPrefs.getVisionVaePath(this)
+            QiVisionModule.disable()
+            QiPrefs.setVisionEnabled(this, false)
+            QiPrefs.setVisionDitPath(this, null)
+            QiPrefs.setVisionVaePath(this, null)
+            if (!ditPath.isNullOrBlank()) File(ditPath).delete()
+            if (!vaePath.isNullOrBlank()) File(vaePath).delete()
+            switchVisionEnabled.isChecked = false
+            refreshVisionUi()
+            Toast.makeText(this, "Arquivos Base-3 Vision removidos (0 B RAM).", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun refreshVisionUi() {
+        val enabled = QiPrefs.isVisionEnabled(this)
+        val ditPath = QiPrefs.getVisionDitPath(this)?.takeIf { File(it).exists() }
+        val vaePath = QiPrefs.getVisionVaePath(this)?.takeIf { File(it).exists() }
+        if (!enabled) {
+            tvVisionStatus.text = if (ditPath != null) {
+                val sz = Formatter.formatShortFileSize(this, File(ditPath).length())
+                "Desligado · 0 B RAM (arquivo salvo no Flash: $sz)"
+            } else {
+                "Desligado · 0 B RAM (libqi_b3_vision.so não carregada)"
+            }
+            return
+        }
+        if (ditPath == null) {
+            tvVisionStatus.text = "⚠️ Ativado, mas sem arquivo .tdb3v. Crie o Mini ou importe um modelo."
+        } else {
+            QiVisionModule.ensureEnabledFromPrefs(this)
+            val sz = Formatter.formatShortFileSize(this, File(ditPath).length())
+            val vaeTag = if (vaePath != null) " + VAE(.tdb3vae)" else ""
+            tvVisionStatus.text = "✅ Ativo: ${File(ditPath).name} ($sz)$vaeTag · ${QiVisionModule.backendInfo()}"
+        }
+    }
+
+    private fun importVisionFileFromUri(uri: Uri) {
+        val name = queryDisplayName(uri) ?: "vision_model.tdb3v"
+        val lower = name.lowercase()
+        tvVisionStatus.text = "⏳ Copiando $name para o cofre Flash-as-RAM..."
+        Thread {
+            try {
+                val dir = QiVisionModule.visionDir(this)
+                val localFile = File(dir, name)
+                contentResolver.openInputStream(uri)?.use { inp ->
+                    FileOutputStream(localFile).use { out -> inp.copyTo(out) }
+                } ?: throw IllegalStateException("Não foi possível ler o arquivo.")
+
+                when {
+                    lower.endsWith(".tdb3vae") -> {
+                        QiPrefs.setVisionVaePath(this, localFile.absolutePath)
+                        runOnUiThread {
+                            QiVisionModule.ensureEnabledFromPrefs(this)
+                            refreshVisionUi()
+                            Toast.makeText(this, "✅ AutoencoderKL VAE ($name) vinculado!", Toast.LENGTH_LONG).show()
+                        }
+                    }
+                    lower.endsWith(".safetensors") -> {
+                        runOnUiThread { tvVisionStatus.text = "⚙️ Convertendo $name → Base-3 (.tdb3v)..." }
+                        val outTdb = File(dir, name.removeSuffix(".safetensors") + "_b3_9.tdb3v")
+                        val rc = QiVisionModule.convertSafetensorsOnDevice(localFile.absolutePath, outTdb.absolutePath, compactB39 = true)
+                        localFile.delete()
+                        runOnUiThread {
+                            if (rc == 0 && outTdb.exists()) {
+                                QiPrefs.setVisionDitPath(this, outTdb.absolutePath)
+                                QiPrefs.setVisionEnabled(this, true)
+                                switchVisionEnabled.isChecked = true
+                                QiVisionModule.ensureEnabledFromPrefs(this)
+                                Toast.makeText(this, "⚡ Safetensors convertido para Base-3 (.tdb3v)!", Toast.LENGTH_LONG).show()
+                            } else {
+                                Toast.makeText(this, "Falha na conversão Safetensors (código $rc).", Toast.LENGTH_LONG).show()
+                            }
+                            refreshVisionUi()
+                        }
+                    }
+                    else -> {
+                        QiPrefs.setVisionDitPath(this, localFile.absolutePath)
+                        QiPrefs.setVisionEnabled(this, true)
+                        runOnUiThread {
+                            switchVisionEnabled.isChecked = true
+                            QiVisionModule.ensureEnabledFromPrefs(this)
+                            refreshVisionUi()
+                            Toast.makeText(this, "✅ Modelo $name pronto no Base-3 Vision!", Toast.LENGTH_LONG).show()
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    Toast.makeText(this, "Erro ao importar: ${e.message}", Toast.LENGTH_LONG).show()
+                    refreshVisionUi()
+                }
+            }
+        }.start()
+    }
+
+    private fun queryDisplayName(uri: Uri): String? {
+        contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+            if (c.moveToFirst()) return c.getString(0)
+        }
+        return uri.lastPathSegment?.substringAfterLast('/')
     }
 
     private fun populateModelList(models: List<QiModelSpec>) {

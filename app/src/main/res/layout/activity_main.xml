@@ -605,5 +605,92 @@
                     android:textSize="12sp" />
             </LinearLayout>
         </LinearLayout>
+
+        <!-- Card 7: Módulo Base-3 Vision (Imagem & Vídeo — Opcional) -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginBottom="24dp"
+            android:background="@drawable/bg_card"
+            android:orientation="vertical"
+            android:padding="15dp">
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="📸 Módulo Base-3 Vision (Imagem &amp; Vídeo · Opcional)"
+                android:textColor="@color/qi_cyan"
+                android:textSize="14sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:text="Arquivo .tdb3v separado do LLM (Flash-as-RAM mmap → PNG → munmap). Desligado = 0 B de RAM. No chat digite: &quot;gera uma imagem de ...&quot;"
+                android:textColor="@color/qi_text_secondary"
+                android:textSize="12sp" />
+
+            <Switch
+                android:id="@+id/switch_vision_enabled"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:text="Ativar geração de imagem Base-3 no chat da QIzinha"
+                android:textColor="@color/qi_text_primary"
+                android:textSize="13sp" />
+
+            <TextView
+                android:id="@+id/tv_vision_status"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
+                android:text="Desligado · 0 B RAM (libqi_b3_vision.so não carregada)"
+                android:textColor="@color/qi_emerald"
+                android:textSize="11.5sp" />
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="10dp"
+                android:orientation="horizontal">
+
+                <Button
+                    android:id="@+id/btn_vision_create_mini"
+                    android:layout_width="0dp"
+                    android:layout_height="38dp"
+                    android:layout_weight="1"
+                    android:background="@drawable/bg_btn_primary"
+                    android:text="⚡ Criar Mini Base-3"
+                    android:textAllCaps="false"
+                    android:textColor="#060D1A"
+                    android:textSize="12sp"
+                    android:textStyle="bold" />
+
+                <Button
+                    android:id="@+id/btn_vision_import"
+                    android:layout_width="0dp"
+                    android:layout_height="38dp"
+                    android:layout_marginStart="6dp"
+                    android:layout_weight="1.1"
+                    android:background="@drawable/bg_btn_secondary"
+                    android:text="📂 Importar .tdb3v"
+                    android:textAllCaps="false"
+                    android:textColor="@color/qi_text_primary"
+                    android:textSize="12sp" />
+
+                <Button
+                    android:id="@+id/btn_vision_delete"
+                    android:layout_width="wrap_content"
+                    android:layout_height="38dp"
+                    android:layout_marginStart="6dp"
+                    android:background="@drawable/bg_btn_secondary"
+                    android:paddingHorizontal="10dp"
+                    android:text="🗑️"
+                    android:textAllCaps="false"
+                    android:textColor="@color/qi_amber"
+                    android:textSize="13sp" />
+            </LinearLayout>
+        </LinearLayout>
     </LinearLayout>
 </ScrollView>
