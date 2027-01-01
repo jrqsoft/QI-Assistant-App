@@ -479,6 +479,9 @@ static size_t compute_payload_layout(const qi_dit_header_t *h, qi_dit_model_t *m
     const uint32_t TD = h->text_dim;
     const uint32_t PD = qi_dit_patch_dim(h);
     const qi_b3_fmt_t fmt = (qi_b3_fmt_t)h->b3_fmt;
+    const uint32_t b3_layout = (h->flags & QI_TDB3V_FLAG_TILE16_256B)
+                             ? (uint32_t)QI_B3_LAYOUT_TILE16_256B
+                             : (uint32_t)QI_B3_LAYOUT_ROW_MAJOR;
 
     size_t off = (size_t)h->data_offset;
 
@@ -501,6 +504,7 @@ static size_t compute_payload_layout(const qi_dit_header_t *h, qi_dit_model_t *m
         (FIELD).cols   = (COLS);                                     \
         (FIELD).fmt    = fmt;                                        \
         (FIELD).blocks = (const void *)(base + off);                 \
+        (FIELD).layout = b3_layout;                                  \
     }                                                                \
     off += qi_b3_mat_bytes((ROWS), (COLS), fmt);                     \
 } while (0)

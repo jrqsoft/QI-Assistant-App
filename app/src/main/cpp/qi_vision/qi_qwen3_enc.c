@@ -491,6 +491,9 @@ static size_t q3_compute_layout(const qi_qwen3_header_t *h, qi_qwen3_enc_t *enc,
     const uint32_t KVD = h->n_kv_heads * h->head_dim;
     const uint32_t HD  = h->head_dim;
     const qi_b3_fmt_t fmt = (qi_b3_fmt_t)h->b3_fmt;
+    const uint32_t b3_layout = (h->flags & QI_TDB3T_FLAG_TILE16_256B)
+                             ? (uint32_t)QI_B3_LAYOUT_TILE16_256B
+                             : (uint32_t)QI_B3_LAYOUT_ROW_MAJOR;
 
     size_t off = (size_t)h->data_offset;
 
@@ -517,6 +520,7 @@ static size_t q3_compute_layout(const qi_qwen3_header_t *h, qi_qwen3_enc_t *enc,
         (FIELD).cols   = (COLS);                                     \
         (FIELD).fmt    = fmt;                                        \
         (FIELD).blocks = (const void *)(base + off);                 \
+        (FIELD).layout = b3_layout;                                  \
     }                                                                \
     off += qi_b3_mat_bytes((ROWS), (COLS), fmt);                     \
 } while (0)
@@ -1176,9 +1180,14 @@ static int q3_stream_b3(FILE *const *ins, const uint64_t *bases, FILE *out, cons
     *off = q3_align_up(*off, 64u);
     if (q3_pad_to(out, *off) != 0) return -1;
     size_t rb = qi_b3_mat_bytes(1u, cols, fmt);
-    float *rf = (float *)calloc(cols, sizeof(float));
-    void  *rq = malloc(rb);
-    if (!rf || !rq) { free(rf); free(rq); return -2; }
+    const int use_tile16 = ((rows % 16u) == 0u);
+    float   *rf     = (float *)calloc(cols, sizeof(float));
+    uint8_t *strip  = (uint8_t *)malloc((use_tile16 ? 16u : 1u) * rb);
+    uint8_t *packed = use_tile16 ? (uint8_t *)malloc(16u * rb) : NULL;
+    if (!rf || !strip || (use_tile16 && !packed)) {
+        free(rf); free(strip); free(packed);
+        return -2;
+    }
     int rc = 0;
     for (uint32_t r = 0; r < rows; ++r) {
         if (t && r < (uint32_t)t->shape[0]) {
@@ -1189,11 +1198,19 @@ static int q3_stream_b3(FILE *const *ins, const uint64_t *bases, FILE *out, cons
         } else {
             memset(rf, 0, (size_t)cols * sizeof(float));
         }
-        if (fmt == QI_B3_FMT_B3_9) qi_b3_quantize_row_9(rf, cols, (qi_b3_block9_t *)rq);
-        else                       qi_b3_quantize_row_27(rf, cols, (qi_b3_block27_t *)rq);
-        if (fwrite(rq, 1, rb, out) != rb) { rc = -4; break; }
+        uint8_t *dst_row = use_tile16 ? (strip + (size_t)(r & 15u) * rb) : strip;
+        if (fmt == QI_B3_FMT_B3_9) qi_b3_quantize_row_9(rf, cols, (qi_b3_block9_t *)dst_row);
+        else                       qi_b3_quantize_row_27(rf, cols, (qi_b3_block27_t *)dst_row);
+        if (use_tile16) {
+            if ((r & 15u) == 15u) {
+                qi_b3_repack_strip16_to_tile16(strip, cols, fmt, packed);
+                if (fwrite(packed, 1, 16u * rb, out) != 16u * rb) { rc = -4; break; }
+            }
+        } else {
+            if (fwrite(strip, 1, rb, out) != rb) { rc = -4; break; }
+        }
     }
-    free(rf); free(rq);
+    free(rf); free(strip); free(packed);
     if (rc == 0) *off += (size_t)rows * rb;
     return rc;
 }
@@ -1527,6 +1544,10 @@ int qi_safetensors_to_tdb3t_multi(const char *const *shard_paths,
     h.think_end_id      = 151668u;
     h.rope_theta        = 1000000.0f;
     h.rms_eps           = 1e-6f;
+    if ((h.hidden_size % 16u) == 0u && (h.intermediate_size % 16u) == 0u &&
+        ((h.n_heads * h.head_dim) % 16u) == 0u && ((h.n_kv_heads * h.head_dim) % 16u) == 0u) {
+        h.flags |= QI_TDB3T_FLAG_TILE16_256B;
+    }
     h.data_offset       = QI_TDB3T_PAGE_ALIGN;
 
     if (progress_cb) progress_cb(5, "Compilando tokenizador BPE...", user_ctx);

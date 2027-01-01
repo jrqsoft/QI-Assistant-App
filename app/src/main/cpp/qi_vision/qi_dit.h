@@ -71,6 +71,7 @@ typedef struct {
 #define QI_TDB3V_FLAG_HAS_EMBEDDED_VAE (1u << 0)
 #define QI_TDB3V_FLAG_VIDEO_CAPABLE    (1u << 1)
 #define QI_TDB3V_FLAG_PARALLEL_SINGLE  (1u << 2)
+#define QI_TDB3V_FLAG_TILE16_256B      (1u << 3)
 
 /* Double-stream MMDiT block (Image stream + Text stream with joint attention) */
 typedef struct {

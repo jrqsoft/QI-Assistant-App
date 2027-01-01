@@ -439,11 +439,13 @@ static int stream_b3_slice(FILE *in, FILE *out, const st_index_t *idx,
     if (pad_out_to(out, *cur_off) != 0) return -1;
 
     size_t row_bytes = qi_b3_mat_bytes(1u, cols, fmt);
-    float *row_f = (float *)calloc(cols, sizeof(float));
-    float *row_d = (float *)calloc(cols, sizeof(float));
-    void  *row_q = malloc(row_bytes);
-    if (!row_f || !row_d || !row_q) {
-        free(row_f); free(row_d); free(row_q);
+    const int use_tile16 = ((rows % 16u) == 0u);
+    float   *row_f  = (float *)calloc(cols, sizeof(float));
+    float   *row_d  = (float *)calloc(cols, sizeof(float));
+    uint8_t *strip  = (uint8_t *)malloc((use_tile16 ? 16u : 1u) * row_bytes);
+    uint8_t *packed = use_tile16 ? (uint8_t *)malloc(16u * row_bytes) : NULL;
+    if (!row_f || !row_d || !strip || (use_tile16 && !packed)) {
+        free(row_f); free(row_d); free(strip); free(packed);
         return -2;
     }
 
@@ -462,6 +464,7 @@ static int stream_b3_slice(FILE *in, FILE *out, const st_index_t *idx,
                 }
             }
         }
+        uint8_t *row_q = use_tile16 ? (strip + (size_t)(r & 15u) * row_bytes) : strip;
         if (fmt == QI_B3_FMT_B3_9) {
             qi_b3_quantize_row_9(row_f, cols, (qi_b3_block9_t *)row_q);
             qi_b3_dequantize_row_9((const qi_b3_block9_t *)row_q, cols, row_d);
@@ -474,10 +477,17 @@ static int stream_b3_slice(FILE *in, FILE *out, const st_index_t *idx,
             n_src += (double)row_f[c] * (double)row_f[c];
             n_dq  += (double)row_d[c] * (double)row_d[c];
         }
-        if (fwrite(row_q, 1, row_bytes, out) != row_bytes) { rc = -4; break; }
+        if (use_tile16) {
+            if ((r & 15u) == 15u) {
+                qi_b3_repack_strip16_to_tile16(strip, cols, fmt, packed);
+                if (fwrite(packed, 1, 16u * row_bytes, out) != 16u * row_bytes) { rc = -4; break; }
+            }
+        } else {
+            if (fwrite(strip, 1, row_bytes, out) != row_bytes) { rc = -4; break; }
+        }
     }
 
-    free(row_f); free(row_d); free(row_q);
+    free(row_f); free(row_d); free(strip); free(packed);
     if (rc != 0) return rc;
 
     if (t) {
@@ -503,19 +513,22 @@ static int stream_b3_concat3(FILE *in, FILE *out, const st_index_t *idx,
 
     const st_tensor_t *ts[3] = { tq, tk, tv };
     size_t row_bytes = qi_b3_mat_bytes(1u, D, fmt);
-    float *row_f = (float *)calloc(D, sizeof(float));
-    float *row_d = (float *)calloc(D, sizeof(float));
-    void  *row_q = malloc(row_bytes);
-    if (!row_f || !row_d || !row_q) {
-        free(row_f); free(row_d); free(row_q);
+    const int use_tile16 = (((3u * D) % 16u) == 0u);
+    float   *row_f  = (float *)calloc(D, sizeof(float));
+    float   *row_d  = (float *)calloc(D, sizeof(float));
+    uint8_t *strip  = (uint8_t *)malloc((use_tile16 ? 16u : 1u) * row_bytes);
+    uint8_t *packed = use_tile16 ? (uint8_t *)malloc(16u * row_bytes) : NULL;
+    if (!row_f || !row_d || !strip || (use_tile16 && !packed)) {
+        free(row_f); free(row_d); free(strip); free(packed);
         return -2;
     }
 
     double dot = 0.0, n_src = 0.0, n_dq = 0.0;
     int rc = 0;
+    uint32_t global_r = 0u;
     for (int k = 0; k < 3 && rc == 0; ++k) {
         const st_tensor_t *t = ts[k];
-        for (uint32_t r = 0; r < D; ++r) {
+        for (uint32_t r = 0; r < D; ++r, ++global_r) {
             memset(row_f, 0, (size_t)D * sizeof(float));
             if (t && t->ndim == 2u && r < (uint32_t)t->shape[0]) {
                 size_t src_cols = (size_t)t->shape[1];
@@ -524,6 +537,7 @@ static int stream_b3_concat3(FILE *in, FILE *out, const st_index_t *idx,
                     rc = -3; break;
                 }
             }
+            uint8_t *row_q = use_tile16 ? (strip + (size_t)(global_r & 15u) * row_bytes) : strip;
             if (fmt == QI_B3_FMT_B3_9) {
                 qi_b3_quantize_row_9(row_f, D, (qi_b3_block9_t *)row_q);
                 qi_b3_dequantize_row_9((const qi_b3_block9_t *)row_q, D, row_d);
@@ -536,12 +550,19 @@ static int stream_b3_concat3(FILE *in, FILE *out, const st_index_t *idx,
                 n_src += (double)row_f[c] * (double)row_f[c];
                 n_dq  += (double)row_d[c] * (double)row_d[c];
             }
-            if (fwrite(row_q, 1, row_bytes, out) != row_bytes) { rc = -4; break; }
+            if (use_tile16) {
+                if ((global_r & 15u) == 15u) {
+                    qi_b3_repack_strip16_to_tile16(strip, D, fmt, packed);
+                    if (fwrite(packed, 1, 16u * row_bytes, out) != 16u * row_bytes) { rc = -4; break; }
+                }
+            } else {
+                if (fwrite(strip, 1, row_bytes, out) != row_bytes) { rc = -4; break; }
+            }
         }
         if (rc == 0 && t) rep->tensors_converted++;
     }
 
-    free(row_f); free(row_d); free(row_q);
+    free(row_f); free(row_d); free(strip); free(packed);
     if (rc != 0) return rc;
 
     if (n_src > 1e-18 && n_dq > 1e-18) {
@@ -667,6 +688,7 @@ int qi_safetensors_to_tdb3v(const char *safetensors_path,
     h.vae_shift       = (h.latent_channels == 32u) ? 0.0f : 0.1159f;
     h.flow_shift      = (n_double > 0u) ? 0.0f : 3.0f;
     h.flags           = QI_TDB3V_FLAG_VIDEO_CAPABLE |
+                        QI_TDB3V_FLAG_TILE16_256B |
                         ((n_double > 0u) ? QI_TDB3V_FLAG_PARALLEL_SINGLE : 0u);
     h.data_offset     = QI_TDB3V_PAGE_ALIGN;
 

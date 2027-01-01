@@ -44,6 +44,11 @@ typedef enum {
     QI_B3_FMT_B3_9  = 1  /*  9 levels {-4..+4},   40 bytes/64w (5.0 bpw, Q4-class) */
 } qi_b3_fmt_t;
 
+typedef enum {
+    QI_B3_LAYOUT_ROW_MAJOR   = 0, /* Classic row-major [rows][cols/64] blocks */
+    QI_B3_LAYOUT_TILE16_256B = 1  /* 16-row pre-transposed 256-bit (32B/64B) cacheline tiles */
+} qi_b3_layout_t;
+
 /* 56 bytes exact (zero struct padding) — identical layout to QI-Base3-LLM v2 */
 typedef struct {
     uint64_t pos1;
@@ -66,12 +71,35 @@ typedef struct {
     float    scale_hi;
 } qi_b3_block9_t;
 
+/*
+ * TILE16-256b pre-transposed 16-row block layouts (EXACT same byte size as 16 rows!):
+ *  - Every tile starts on a 64-byte cacheline & 32-byte (256-bit) boundary.
+ *  - pnX[k][0..15]  = byte k of posX across 16 rows (low nibble = g=2k, high nibble = g=2k+1)
+ *  - pnX[k][16..31] = byte k of negX across 16 rows
+ *  - One 256-bit load (`ldp q,q` ARM64 / `vmovdqu ymm` AVX2) loads BOTH pos & neg for 16 rows x 2 groups!
+ */
+typedef struct {
+    float   scale_lo[16]; /*   0.. 63 ( 64 B = 1 cacheline = 2 x 256-bit) */
+    float   scale_hi[16]; /*  64..127 ( 64 B = 1 cacheline = 2 x 256-bit) */
+    uint8_t pn1[8][32];   /* 128..383 (256 B = 4 cachelines = 8 x 256-bit) */
+    uint8_t pn3[8][32];   /* 384..639 (256 B = 4 cachelines = 8 x 256-bit) */
+} qi_b3_tile16_9_t;       /* 640 bytes exact == 16 * sizeof(qi_b3_block9_t) */
+
+typedef struct {
+    float   scale_lo[16]; /*   0.. 63 ( 64 B = 1 cacheline = 2 x 256-bit) */
+    float   scale_hi[16]; /*  64..127 ( 64 B = 1 cacheline = 2 x 256-bit) */
+    uint8_t pn1[8][32];   /* 128..383 (256 B = 4 cachelines = 8 x 256-bit) */
+    uint8_t pn3[8][32];   /* 384..639 (256 B = 4 cachelines = 8 x 256-bit) */
+    uint8_t pn9[8][32];   /* 640..895 (256 B = 4 cachelines = 8 x 256-bit) */
+} qi_b3_tile16_27_t;      /* 896 bytes exact == 16 * sizeof(qi_b3_block27_t) */
+
 /* Read-only view of a Base-3 quantized linear weight matrix [rows x cols] */
 typedef struct {
     uint32_t    rows;
     uint32_t    cols;   /* padded multiple of 64 */
     qi_b3_fmt_t fmt;
-    const void *blocks; /* qi_b3_block27_t* or qi_b3_block9_t* */
+    const void *blocks; /* row-major blocks OR tile16-256b tiles (same total byte size!) */
+    uint32_t    layout; /* qi_b3_layout_t (0 = ROW_MAJOR, 1 = TILE16_256B) */
 } qi_b3_mat_t;
 
 /* Precomputed activation LUT4 for one vector of length `cols` */
@@ -99,6 +127,12 @@ void qi_b3_dequantize_row_9(const qi_b3_block9_t *src, size_t cols, float *dst);
 void qi_b3_quantize_mat(const float *src, uint32_t rows, uint32_t cols,
                         qi_b3_fmt_t fmt, void *dst_blocks);
 void qi_b3_dequantize_mat(const qi_b3_mat_t *W, float *dst);
+
+/* Repack row-major Base-3 blocks into 256-bit aligned TILE16_256B layout (exact same size!) */
+void qi_b3_repack_strip16_to_tile16(const void *src_16rows, uint32_t cols,
+                                    qi_b3_fmt_t fmt, void *dst_strip_tile16);
+void qi_b3_repack_mat_to_tile16(const void *src_row_major, uint32_t rows, uint32_t cols,
+                                qi_b3_fmt_t fmt, void *dst_tile16);
 
 /* Build L1d 4-weight nibble lookup table for one input activation vector x[len] */
 float qi_b3_prepare_lut4(const float *QI_RESTRICT x,

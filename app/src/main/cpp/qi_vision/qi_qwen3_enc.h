@@ -59,6 +59,7 @@ typedef struct {
 } qi_qwen3_header_t;
 
 #define QI_TDB3T_FLAG_SKIP_THINK_TAGS (1u << 0)
+#define QI_TDB3T_FLAG_TILE16_256B     (1u << 1)
 
 typedef struct {
     const float *in_norm_w;     /* FP32 [hidden] */
