@@ -1,0 +1,1065 @@
+/*
+ * QI-Base3-Vision (JRQ Soft)
+ * qi_dit.c — Bare-Metal C11 Base-3 Diffusion Transformer (.tdb3v Flash-as-RAM)
+ */
+
+#include "qi_dit.h"
+#include <errno.h>
+#include <fcntl.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#ifndef M_PI
+#  define M_PI 3.14159265358979323846
+#endif
+
+/* ============================================================================
+ * 1. Deterministic PRNG (Xoshiro256** + Box-Muller Gaussian)
+ * ============================================================================ */
+
+typedef struct {
+    uint64_t s[4];
+} qi_rng_t;
+
+static uint64_t splitmix64(uint64_t *x) {
+    uint64_t z = (*x += UINT64_C(0x9e3779b97f4a7c15));
+    z = (z ^ (z >> 30)) * UINT64_C(0xbf58476d1ce4e5b9);
+    z = (z ^ (z >> 27)) * UINT64_C(0x94d049bb133111eb);
+    return z ^ (z >> 31);
+}
+
+static void rng_seed(qi_rng_t *r, uint64_t seed) {
+    uint64_t x = seed ? seed : UINT64_C(0x5149564953494f4e);
+    r->s[0] = splitmix64(&x);
+    r->s[1] = splitmix64(&x);
+    r->s[2] = splitmix64(&x);
+    r->s[3] = splitmix64(&x);
+}
+
+static inline uint64_t rotl64(uint64_t x, int k) {
+    return (x << k) | (x >> (64 - k));
+}
+
+static uint64_t rng_next(qi_rng_t *r) {
+    uint64_t res = rotl64(r->s[1] * 5u, 7) * 9u;
+    uint64_t t = r->s[1] << 17;
+    r->s[2] ^= r->s[0];
+    r->s[3] ^= r->s[1];
+    r->s[1] ^= r->s[2];
+    r->s[0] ^= r->s[3];
+    r->s[2] ^= t;
+    r->s[3] = rotl64(r->s[3], 45);
+    return res;
+}
+
+static float rng_uniform01(qi_rng_t *r) {
+    /* Strictly in (0, 1) for safe log() in Box-Muller */
+    return ((float)(rng_next(r) >> 40) + 0.5f) * (1.0f / 16777216.0f);
+}
+
+static void rng_fill_normal(qi_rng_t *r, float *dst, size_t n, float std) {
+    size_t i = 0;
+    while (i < n) {
+        float u1 = rng_uniform01(r);
+        float u2 = rng_uniform01(r);
+        float mag = std * sqrtf(-2.0f * logf(u1));
+        float ang = 2.0f * (float)M_PI * u2;
+        dst[i++] = mag * cosf(ang);
+        if (i < n) dst[i++] = mag * sinf(ang);
+    }
+}
+
+/* ============================================================================
+ * 2. Scalar / Vector Primitives (RMSNorm, LayerNorm, SiLU, adaLN, Linear FP32)
+ * ============================================================================ */
+
+static inline float silu_f(float x) {
+    return x / (1.0f + expf(-x));
+}
+
+static void rms_norm_vec(float *x, const float *w, uint32_t dim, float eps) {
+    double ss = 0.0;
+    for (uint32_t i = 0; i < dim; ++i) ss += (double)x[i] * (double)x[i];
+    float inv = 1.0f / sqrtf((float)(ss / (double)dim) + eps);
+    if (w) {
+        for (uint32_t i = 0; i < dim; ++i) x[i] = x[i] * inv * w[i];
+    } else {
+        for (uint32_t i = 0; i < dim; ++i) x[i] *= inv;
+    }
+}
+
+/* Unweighted LayerNorm + adaLN shift/scale: y = LN(x) * (1 + scale) + shift */
+static void adaln_modulate_tokens(const float *x, uint32_t n_tokens, uint32_t dim,
+                                  const float *shift, const float *scale,
+                                  float eps, float *out) {
+    for (uint32_t t = 0; t < n_tokens; ++t) {
+        const float *xt = x + (size_t)t * dim;
+        float *ot = out + (size_t)t * dim;
+        double mean = 0.0;
+        for (uint32_t i = 0; i < dim; ++i) mean += xt[i];
+        mean /= (double)dim;
+        double var = 0.0;
+        for (uint32_t i = 0; i < dim; ++i) {
+            double d = xt[i] - mean;
+            var += d * d;
+        }
+        float inv = 1.0f / sqrtf((float)(var / (double)dim) + eps);
+        for (uint32_t i = 0; i < dim; ++i) {
+            float nrm = (xt[i] - (float)mean) * inv;
+            ot[i] = nrm * (1.0f + scale[i]) + shift[i];
+        }
+    }
+}
+
+/* Residual gated add: dst[t, i] += gate[i] * delta[t, i] */
+static void gated_residual_add(float *dst, const float *delta, const float *gate,
+                               uint32_t n_tokens, uint32_t dim) {
+    for (uint32_t t = 0; t < n_tokens; ++t) {
+        float *d = dst + (size_t)t * dim;
+        const float *s = delta + (size_t)t * dim;
+        for (uint32_t i = 0; i < dim; ++i) {
+            d[i] += gate[i] * s[i];
+        }
+    }
+}
+
+/* Small FP32 linear projection for input/output/time heads (<2% of FLOPs) */
+static void fp32_linear_batch(const float *W, const float *bias,
+                              const float *X, uint32_t n_tokens,
+                              uint32_t in_dim, uint32_t out_dim, float *Y) {
+    for (uint32_t t = 0; t < n_tokens; ++t) {
+        const float *xt = X + (size_t)t * in_dim;
+        float *yt = Y + (size_t)t * out_dim;
+        for (uint32_t r = 0; r < out_dim; ++r) {
+            const float *wr = W + (size_t)r * in_dim;
+            float acc = bias ? bias[r] : 0.0f;
+            for (uint32_t c = 0; c < in_dim; ++c) acc += wr[c] * xt[c];
+            yt[r] = acc;
+        }
+    }
+}
+
+/* ============================================================================
+ * 3. Timestep Sinusoidal Embedding, 4-Axis RoPE, and Bidirectional FlashAttention
+ * ============================================================================ */
+
+void qi_dit_timestep_embed(float timestep, float *out_256) {
+    const float t_scaled = timestep * 1000.0f;
+    const uint32_t half = 128u;
+    const float log_max = logf(10000.0f);
+    for (uint32_t i = 0; i < half; ++i) {
+        float freq = expf(-log_max * (float)i / (float)half);
+        float arg = t_scaled * freq;
+        out_256[i]        = cosf(arg);
+        out_256[i + half] = sinf(arg);
+    }
+}
+
+void qi_dit_apply_rope4d(float *q_or_k, uint32_t n_tokens, uint32_t n_heads,
+                         uint32_t head_dim, const qi_rope4d_pos_t *pos, float theta) {
+    const uint32_t axis_dim = head_dim / 4u; /* e.g. 32 dims per axis for head_dim=128 */
+    const uint32_t half_axis = axis_dim / 2u;
+    const float log_theta = logf(theta > 1.0f ? theta : 10000.0f);
+
+    for (uint32_t tok = 0; tok < n_tokens; ++tok) {
+        int32_t coords[4] = { pos[tok].t, pos[tok].h, pos[tok].w, pos[tok].l };
+        for (uint32_t h = 0; h < n_heads; ++h) {
+            float *vec = q_or_k + ((size_t)tok * n_heads + h) * head_dim;
+            for (uint32_t ax = 0; ax < 4u; ++ax) {
+                float p = (float)coords[ax];
+                if (p == 0.0f) continue;
+                float *v = vec + ax * axis_dim;
+                for (uint32_t i = 0; i < half_axis; ++i) {
+                    float inv_freq = expf(-log_theta * (2.0f * (float)i) / (float)axis_dim);
+                    float ang = p * inv_freq;
+                    float c = cosf(ang);
+                    float s = sinf(ang);
+                    float v0 = v[2u * i];
+                    float v1 = v[2u * i + 1u];
+                    v[2u * i]      = v0 * c - v1 * s;
+                    v[2u * i + 1u] = v0 * s + v1 * c;
+                }
+            }
+        }
+    }
+}
+
+/*
+ * Bidirectional Tiled FlashAttention (Online Softmax, O(TILE_KV) scratch RAM!):
+ * Computes O = softmax(Q @ K^T / sqrt(head_dim)) @ V without ever allocating
+ * an N x N attention matrix — critical for 1024..4096 image/video tokens on Android.
+ */
+#define QI_ATTN_TILE_KV 64u
+
+void qi_dit_tiled_attention(const float *Q, const float *K, const float *V,
+                            uint32_t n_tokens, uint32_t n_heads, uint32_t head_dim,
+                            float *O) {
+    const float scale = 1.0f / sqrtf((float)head_dim);
+    const size_t row_stride = (size_t)n_heads * head_dim;
+    float scores[QI_ATTN_TILE_KV];
+
+    for (uint32_t h = 0; h < n_heads; ++h) {
+        const size_t h_off = (size_t)h * head_dim;
+        for (uint32_t qi = 0; qi < n_tokens; ++qi) {
+            const float *q = Q + (size_t)qi * row_stride + h_off;
+            float *o = O + (size_t)qi * row_stride + h_off;
+            memset(o, 0, (size_t)head_dim * sizeof(float));
+
+            float m_i = -1e30f;
+            float l_i = 0.0f;
+
+            for (uint32_t k0 = 0; k0 < n_tokens; k0 += QI_ATTN_TILE_KV) {
+                uint32_t k_end = k0 + QI_ATTN_TILE_KV;
+                if (k_end > n_tokens) k_end = n_tokens;
+                uint32_t tile_n = k_end - k0;
+
+                float tile_max = -1e30f;
+                for (uint32_t j = 0; j < tile_n; ++j) {
+                    const float *k = K + (size_t)(k0 + j) * row_stride + h_off;
+                    float dot = 0.0f;
+                    for (uint32_t d = 0; d < head_dim; ++d) dot += q[d] * k[d];
+                    float s = dot * scale;
+                    scores[j] = s;
+                    if (s > tile_max) tile_max = s;
+                }
+
+                float m_new = (tile_max > m_i) ? tile_max : m_i;
+                float alpha = expf(m_i - m_new);
+                if (l_i > 0.0f) {
+                    for (uint32_t d = 0; d < head_dim; ++d) o[d] *= alpha;
+                    l_i *= alpha;
+                }
+
+                for (uint32_t j = 0; j < tile_n; ++j) {
+                    float p = expf(scores[j] - m_new);
+                    l_i += p;
+                    const float *v = V + (size_t)(k0 + j) * row_stride + h_off;
+                    for (uint32_t d = 0; d < head_dim; ++d) o[d] += p * v[d];
+                }
+                m_i = m_new;
+            }
+
+            float inv_l = (l_i > 1e-12f) ? (1.0f / l_i) : 0.0f;
+            for (uint32_t d = 0; d < head_dim; ++d) o[d] *= inv_l;
+        }
+    }
+}
+
+/*
+ * FlowMatch Euler Sigma Schedule:
+ *  - If flow_shift == 0: FLUX.2 Klein empirical mu shift based on image_seq_len & steps
+ *  - If flow_shift >  0: Fixed FlowMatch shift `s * t / (1 + (s - 1) * t)` (Z-Image/Wan)
+ */
+void qi_dit_build_sigmas(uint32_t steps, uint32_t img_seq_len, float flow_shift,
+                         float *out_sigmas) {
+    if (steps == 0u) steps = 4u;
+
+    float mu = 0.0f;
+    if (flow_shift <= 0.0f) {
+        /* FLUX.2 Klein empirical mu formula (linearly interpolated over seq_len) */
+        const float x1 = 256.0f, y1 = 0.5f;
+        const float x2 = 4096.0f, y2 = 1.15f;
+        float seq = (float)img_seq_len;
+        if (seq < x1) seq = x1;
+        if (seq > x2) seq = x2;
+        mu = y1 + (y2 - y1) * (seq - x1) / (x2 - x1);
+    }
+
+    for (uint32_t i = 0; i <= steps; ++i) {
+        if (i == steps) {
+            out_sigmas[i] = 0.0f;
+        } else {
+            float t = 1.0f - (float)i / (float)steps;
+            if (i == 0u) {
+                out_sigmas[i] = 1.0f;
+            } else if (flow_shift <= 0.0f) {
+                float emu = expf(mu);
+                out_sigmas[i] = emu / (emu + (1.0f / t - 1.0f));
+            } else {
+                out_sigmas[i] = (flow_shift * t) / (1.0f + (flow_shift - 1.0f) * t);
+            }
+        }
+    }
+}
+
+void qi_dit_encode_prompt_fallback(const char *prompt, uint32_t n_txt,
+                                   uint32_t text_dim, float *out_txt_emb) {
+    uint64_t h = UINT64_C(14695981039346656037);
+    if (prompt) {
+        for (const unsigned char *p = (const unsigned char *)prompt; *p; ++p) {
+            h ^= (uint64_t)(*p);
+            h *= UINT64_C(1099511628211);
+        }
+    }
+    qi_rng_t rng;
+    rng_seed(&rng, h);
+    rng_fill_normal(&rng, out_txt_emb, (size_t)n_txt * text_dim, 0.25f);
+}
+
+/* ============================================================================
+ * 4. .tdb3v Layout Calculator, Zero-Copy mmap Loader & Preset Creator
+ * ============================================================================ */
+
+static inline size_t align_up(size_t v, size_t a) {
+    return (v + a - 1u) & ~(a - 1u);
+}
+
+static size_t compute_payload_layout(const qi_dit_header_t *h, qi_dit_model_t *m,
+                                     uint8_t *base) {
+    const uint32_t D  = h->dim;
+    const uint32_t M  = h->mlp_dim;
+    const uint32_t HD = h->head_dim;
+    const uint32_t TD = h->text_dim;
+    const uint32_t PD = qi_dit_patch_dim(h);
+    const qi_b3_fmt_t fmt = (qi_b3_fmt_t)h->b3_fmt;
+
+    size_t off = (size_t)h->data_offset;
+
+#define MAP_F32(FIELD, COUNT) do {                                   \
+    off = align_up(off, 64u);                                        \
+    if (m && base) (FIELD) = (const float *)(base + off);            \
+    off += (size_t)(COUNT) * sizeof(float);                          \
+} while (0)
+
+#define MAP_B3(FIELD, ROWS, COLS) do {                               \
+    off = align_up(off, 64u);                                        \
+    if (m && base) {                                                 \
+        (FIELD).rows   = (ROWS);                                     \
+        (FIELD).cols   = (COLS);                                     \
+        (FIELD).fmt    = fmt;                                        \
+        (FIELD).blocks = (const void *)(base + off);                 \
+    }                                                                \
+    off += qi_b3_mat_bytes((ROWS), (COLS), fmt);                     \
+} while (0)
+
+    /* Global heads (FP32) */
+    if (m) {
+        MAP_F32(m->img_in_w,     (size_t)D * PD);
+        MAP_F32(m->img_in_b,     D);
+        MAP_F32(m->txt_in_w,     (size_t)D * TD);
+        MAP_F32(m->txt_in_b,     D);
+        MAP_F32(m->time_w1,      (size_t)D * 256u);
+        MAP_F32(m->time_b1,      D);
+        MAP_F32(m->time_w2,      (size_t)D * D);
+        MAP_F32(m->time_b2,      D);
+        MAP_F32(m->final_mod_w,  2u * D);
+        MAP_F32(m->final_proj_w, (size_t)PD * D);
+        MAP_F32(m->final_proj_b, PD);
+    } else {
+        const float *dummy = NULL; (void)dummy;
+        off = align_up(off, 64u) + (size_t)D * PD * sizeof(float);
+        off = align_up(off, 64u) + (size_t)D * sizeof(float);
+        off = align_up(off, 64u) + (size_t)D * TD * sizeof(float);
+        off = align_up(off, 64u) + (size_t)D * sizeof(float);
+        off = align_up(off, 64u) + (size_t)D * 256u * sizeof(float);
+        off = align_up(off, 64u) + (size_t)D * sizeof(float);
+        off = align_up(off, 64u) + (size_t)D * D * sizeof(float);
+        off = align_up(off, 64u) + (size_t)D * sizeof(float);
+        off = align_up(off, 64u) + (size_t)(2u * D) * sizeof(float);
+        off = align_up(off, 64u) + (size_t)PD * D * sizeof(float);
+        off = align_up(off, 64u) + (size_t)PD * sizeof(float);
+    }
+
+    /* Double-stream MMDiT blocks (4 KB page-aligned per block for Flash-as-RAM streaming!) */
+    for (uint32_t i = 0; i < h->n_double_blocks; ++i) {
+        off = align_up(off, QI_TDB3V_PAGE_ALIGN);
+        size_t b_start = off;
+        qi_dit_double_block_t *blk = (m && m->double_blocks) ? &m->double_blocks[i] : NULL;
+        if (blk && base) {
+            MAP_F32(blk->img_mod_w,  6u * D);
+            MAP_F32(blk->txt_mod_w,  6u * D);
+            MAP_F32(blk->img_q_norm, HD);
+            MAP_F32(blk->img_k_norm, HD);
+            MAP_F32(blk->txt_q_norm, HD);
+            MAP_F32(blk->txt_k_norm, HD);
+
+            MAP_B3(blk->img_qkv,      3u * D, D);
+            MAP_B3(blk->img_proj,     D,      D);
+            MAP_B3(blk->img_mlp_gate, M,      D);
+            MAP_B3(blk->img_mlp_up,   M,      D);
+            MAP_B3(blk->img_mlp_down, D,      M);
+
+            MAP_B3(blk->txt_qkv,      3u * D, D);
+            MAP_B3(blk->txt_proj,     D,      D);
+            MAP_B3(blk->txt_mlp_gate, M,      D);
+            MAP_B3(blk->txt_mlp_up,   M,      D);
+            MAP_B3(blk->txt_mlp_down, D,      M);
+
+            blk->mmap_start = b_start;
+            blk->mmap_len   = off - b_start;
+        } else {
+            off = align_up(off, 64u) + (size_t)(6u * D) * sizeof(float);
+            off = align_up(off, 64u) + (size_t)(6u * D) * sizeof(float);
+            off = align_up(off, 64u) + (size_t)HD * sizeof(float);
+            off = align_up(off, 64u) + (size_t)HD * sizeof(float);
+            off = align_up(off, 64u) + (size_t)HD * sizeof(float);
+            off = align_up(off, 64u) + (size_t)HD * sizeof(float);
+
+            off = align_up(off, 64u) + qi_b3_mat_bytes(3u * D, D, fmt);
+            off = align_up(off, 64u) + qi_b3_mat_bytes(D,      D, fmt);
+            off = align_up(off, 64u) + qi_b3_mat_bytes(M,      D, fmt);
+            off = align_up(off, 64u) + qi_b3_mat_bytes(M,      D, fmt);
+            off = align_up(off, 64u) + qi_b3_mat_bytes(D,      M, fmt);
+
+            off = align_up(off, 64u) + qi_b3_mat_bytes(3u * D, D, fmt);
+            off = align_up(off, 64u) + qi_b3_mat_bytes(D,      D, fmt);
+            off = align_up(off, 64u) + qi_b3_mat_bytes(M,      D, fmt);
+            off = align_up(off, 64u) + qi_b3_mat_bytes(M,      D, fmt);
+            off = align_up(off, 64u) + qi_b3_mat_bytes(D,      M, fmt);
+        }
+    }
+
+    /* Single-stream DiT blocks (4 KB page-aligned per block for Flash-as-RAM streaming!) */
+    for (uint32_t i = 0; i < h->n_single_blocks; ++i) {
+        off = align_up(off, QI_TDB3V_PAGE_ALIGN);
+        size_t b_start = off;
+        qi_dit_single_block_t *blk = (m && m->single_blocks) ? &m->single_blocks[i] : NULL;
+        if (blk && base) {
+            MAP_F32(blk->mod_w,  6u * D);
+            MAP_F32(blk->q_norm, HD);
+            MAP_F32(blk->k_norm, HD);
+
+            MAP_B3(blk->qkv,      3u * D, D);
+            MAP_B3(blk->proj,     D,      D);
+            MAP_B3(blk->mlp_gate, M,      D);
+            MAP_B3(blk->mlp_up,   M,      D);
+            MAP_B3(blk->mlp_down, D,      M);
+
+            blk->mmap_start = b_start;
+            blk->mmap_len   = off - b_start;
+        } else {
+            off = align_up(off, 64u) + (size_t)(6u * D) * sizeof(float);
+            off = align_up(off, 64u) + (size_t)HD * sizeof(float);
+            off = align_up(off, 64u) + (size_t)HD * sizeof(float);
+
+            off = align_up(off, 64u) + qi_b3_mat_bytes(3u * D, D, fmt);
+            off = align_up(off, 64u) + qi_b3_mat_bytes(D,      D, fmt);
+            off = align_up(off, 64u) + qi_b3_mat_bytes(M,      D, fmt);
+            off = align_up(off, 64u) + qi_b3_mat_bytes(M,      D, fmt);
+            off = align_up(off, 64u) + qi_b3_mat_bytes(D,      M, fmt);
+        }
+    }
+
+#undef MAP_F32
+#undef MAP_B3
+    return align_up(off, QI_TDB3V_PAGE_ALIGN);
+}
+
+int qi_dit_open(const char *path, qi_dit_model_t *m) {
+    if (!path || !m) return -1;
+    memset(m, 0, sizeof(*m));
+    m->fd = -1;
+
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return -2;
+
+    struct stat st;
+    if (fstat(fd, &st) != 0 || (size_t)st.st_size < sizeof(qi_dit_header_t)) {
+        close(fd);
+        return -3;
+    }
+
+    void *base = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (base == MAP_FAILED) {
+        close(fd);
+        return -4;
+    }
+
+    qi_dit_header_t hdr;
+    memcpy(&hdr, base, sizeof(hdr));
+    if (memcmp(hdr.magic, QI_TDB3V_MAGIC, 7) != 0 || hdr.version != QI_TDB3V_VERSION) {
+        munmap(base, (size_t)st.st_size);
+        close(fd);
+        return -5;
+    }
+    if ((hdr.dim % 64u) != 0u || (hdr.mlp_dim % 64u) != 0u ||
+        (hdr.head_dim % 4u) != 0u || hdr.n_heads * hdr.head_dim != hdr.dim) {
+        munmap(base, (size_t)st.st_size);
+        close(fd);
+        return -6;
+    }
+
+    size_t expected = compute_payload_layout(&hdr, NULL, NULL);
+    if ((size_t)st.st_size < expected) {
+        munmap(base, (size_t)st.st_size);
+        close(fd);
+        return -7;
+    }
+
+    m->hdr = hdr;
+    m->fd = fd;
+    m->mmap_base = base;
+    m->mmap_size = (size_t)st.st_size;
+
+    if (hdr.n_double_blocks > 0u) {
+        m->double_blocks = (qi_dit_double_block_t *)calloc(hdr.n_double_blocks, sizeof(*m->double_blocks));
+        if (!m->double_blocks) { qi_dit_close(m); return -8; }
+    }
+    if (hdr.n_single_blocks > 0u) {
+        m->single_blocks = (qi_dit_single_block_t *)calloc(hdr.n_single_blocks, sizeof(*m->single_blocks));
+        if (!m->single_blocks) { qi_dit_close(m); return -8; }
+    }
+
+    compute_payload_layout(&hdr, m, (uint8_t *)base);
+    madvise(base, m->mmap_size, MADV_SEQUENTIAL);
+    return 0;
+}
+
+void qi_dit_close(qi_dit_model_t *m) {
+    if (!m) return;
+    free(m->double_blocks);
+    free(m->single_blocks);
+    if (m->mmap_base && m->mmap_size > 0u) {
+        munmap(m->mmap_base, m->mmap_size);
+    }
+    if (m->fd >= 0) close(m->fd);
+    memset(m, 0, sizeof(*m));
+    m->fd = -1;
+}
+
+static int write_zeros(FILE *f, size_t n) {
+    static const uint8_t z[4096] = {0};
+    while (n > 0u) {
+        size_t chunk = (n > sizeof(z)) ? sizeof(z) : n;
+        if (fwrite(z, 1, chunk, f) != chunk) return -1;
+        n -= chunk;
+    }
+    return 0;
+}
+
+static int pad_file_to(FILE *f, size_t target_off) {
+    long cur = ftell(f);
+    if (cur < 0 || (size_t)cur > target_off) return -1;
+    return write_zeros(f, target_off - (size_t)cur);
+}
+
+static int write_rand_f32(FILE *f, qi_rng_t *rng, size_t count, float std, float add_const) {
+    float buf[1024];
+    size_t rem = count;
+    while (rem > 0u) {
+        size_t chunk = (rem > 1024u) ? 1024u : rem;
+        rng_fill_normal(rng, buf, chunk, std);
+        if (add_const != 0.0f) {
+            for (size_t i = 0; i < chunk; ++i) buf[i] += add_const;
+        }
+        if (fwrite(buf, sizeof(float), chunk, f) != chunk) return -1;
+        rem -= chunk;
+    }
+    return 0;
+}
+
+static int write_rand_b3_mat(FILE *f, qi_rng_t *rng, uint32_t rows, uint32_t cols,
+                             qi_b3_fmt_t fmt, float std) {
+    float *row_f = (float *)malloc((size_t)cols * sizeof(float));
+    size_t row_bytes = qi_b3_mat_bytes(1u, cols, fmt);
+    void *row_q = malloc(row_bytes);
+    if (!row_f || !row_q) { free(row_f); free(row_q); return -1; }
+
+    int rc = 0;
+    for (uint32_t r = 0; r < rows; ++r) {
+        rng_fill_normal(rng, row_f, cols, std);
+        if (fmt == QI_B3_FMT_B3_9) {
+            qi_b3_quantize_row_9(row_f, cols, (qi_b3_block9_t *)row_q);
+        } else {
+            qi_b3_quantize_row_27(row_f, cols, (qi_b3_block27_t *)row_q);
+        }
+        if (fwrite(row_q, 1, row_bytes, f) != row_bytes) { rc = -1; break; }
+    }
+    free(row_f);
+    free(row_q);
+    return rc;
+}
+
+int qi_dit_create_preset(const char *path, const char *preset, qi_b3_fmt_t fmt, uint64_t seed) {
+    if (!path || !preset) return -1;
+
+    qi_dit_header_t h;
+    memset(&h, 0, sizeof(h));
+    memcpy(h.magic, QI_TDB3V_MAGIC, 8);
+    h.version     = QI_TDB3V_VERSION;
+    h.b3_fmt      = (uint32_t)fmt;
+    h.data_offset = QI_TDB3V_PAGE_ALIGN;
+    h.rms_eps     = 1e-6f;
+    h.vae_scale   = 0.3611f;
+    h.vae_shift   = 0.1159f;
+    h.patch_size  = 2u;
+
+    if (strcmp(preset, "tiny") == 0) {
+        h.arch            = QI_DIT_ARCH_FLUX2_KLEIN;
+        h.dim             = 128u;
+        h.mlp_dim         = 384u;
+        h.n_heads         = 4u;
+        h.head_dim        = 32u;
+        h.n_double_blocks = 1u;
+        h.n_single_blocks = 2u;
+        h.text_dim        = 128u;
+        h.latent_channels = 16u;
+        h.default_steps   = 4u;
+        h.rope_theta      = 2000.0f;
+        h.flow_shift      = 0.0f;
+        h.flags           = QI_TDB3V_FLAG_VIDEO_CAPABLE;
+    } else if (strcmp(preset, "mini") == 0) {
+        h.arch            = QI_DIT_ARCH_FLUX2_KLEIN;
+        h.dim             = 384u;
+        h.mlp_dim         = 1152u;
+        h.n_heads         = 6u;
+        h.head_dim        = 64u;
+        h.n_double_blocks = 2u;
+        h.n_single_blocks = 4u;
+        h.text_dim        = 384u;
+        h.latent_channels = 16u;
+        h.default_steps   = 4u;
+        h.rope_theta      = 2000.0f;
+        h.flow_shift      = 0.0f;
+        h.flags           = QI_TDB3V_FLAG_VIDEO_CAPABLE;
+    } else if (strcmp(preset, "video-mini") == 0) {
+        h.arch            = QI_DIT_ARCH_VIDEO_DIT;
+        h.dim             = 256u;
+        h.mlp_dim         = 768u;
+        h.n_heads         = 4u;
+        h.head_dim        = 64u;
+        h.n_double_blocks = 1u;
+        h.n_single_blocks = 3u;
+        h.text_dim        = 256u;
+        h.latent_channels = 16u;
+        h.default_steps   = 4u;
+        h.rope_theta      = 10000.0f;
+        h.flow_shift      = 3.0f;
+        h.flags           = QI_TDB3V_FLAG_VIDEO_CAPABLE;
+    } else if (strcmp(preset, "flux2-klein-4b") == 0) {
+        /* Exact Black Forest Labs FLUX.2-klein-4B architecture constants */
+        h.arch            = QI_DIT_ARCH_FLUX2_KLEIN;
+        h.dim             = 3072u;
+        h.mlp_dim         = 9216u;
+        h.n_heads         = 24u;
+        h.head_dim        = 128u;
+        h.n_double_blocks = 5u;
+        h.n_single_blocks = 20u;
+        h.text_dim        = 7680u;
+        h.latent_channels = 32u;
+        h.default_steps   = 4u;
+        h.rope_theta      = 2000.0f;
+        h.flow_shift      = 0.0f;
+        h.flags           = QI_TDB3V_FLAG_VIDEO_CAPABLE;
+    } else if (strcmp(preset, "zimage-turbo") == 0) {
+        /* Exact Tongyi-MAI Z-Image-Turbo S3-DiT architecture constants */
+        h.arch            = QI_DIT_ARCH_S3_DIT;
+        h.dim             = 3840u;
+        h.mlp_dim         = 10240u;
+        h.n_heads         = 30u;
+        h.head_dim        = 128u;
+        h.n_double_blocks = 0u;
+        h.n_single_blocks = 30u;
+        h.text_dim        = 2560u;
+        h.latent_channels = 16u;
+        h.default_steps   = 8u;
+        h.rope_theta      = 256.0f;
+        h.flow_shift      = 3.0f;
+        h.flags           = QI_TDB3V_FLAG_VIDEO_CAPABLE;
+    } else {
+        return -2;
+    }
+
+    h.total_bytes = compute_payload_layout(&h, NULL, NULL);
+
+    FILE *f = fopen(path, "wb");
+    if (!f) return -3;
+
+    if (fwrite(&h, sizeof(h), 1, f) != 1) { fclose(f); return -4; }
+
+    qi_rng_t rng;
+    rng_seed(&rng, seed ? seed : 42u);
+
+    const uint32_t D  = h.dim;
+    const uint32_t M  = h.mlp_dim;
+    const uint32_t HD = h.head_dim;
+    const uint32_t TD = h.text_dim;
+    const uint32_t PD = qi_dit_patch_dim(&h);
+    const float w_std = 1.0f / sqrtf((float)D);
+    size_t off = h.data_offset;
+
+#define W_F32(CNT, STD, ADD) do {                                    \
+    off = align_up(off, 64u);                                        \
+    if (pad_file_to(f, off) != 0) goto fail;                         \
+    if (write_rand_f32(f, &rng, (CNT), (STD), (ADD)) != 0) goto fail;\
+    off += (size_t)(CNT) * sizeof(float);                            \
+} while (0)
+
+#define W_B3(R, C, STD) do {                                         \
+    off = align_up(off, 64u);                                        \
+    if (pad_file_to(f, off) != 0) goto fail;                         \
+    if (write_rand_b3_mat(f, &rng, (R), (C), fmt, (STD)) != 0) goto fail; \
+    off += qi_b3_mat_bytes((R), (C), fmt);                           \
+} while (0)
+
+    W_F32((size_t)D * PD, 1.0f / sqrtf((float)PD), 0.0f);
+    W_F32(D, 0.01f, 0.0f);
+    W_F32((size_t)D * TD, 1.0f / sqrtf((float)TD), 0.0f);
+    W_F32(D, 0.01f, 0.0f);
+    W_F32((size_t)D * 256u, 0.05f, 0.0f);
+    W_F32(D, 0.01f, 0.0f);
+    W_F32((size_t)D * D, w_std, 0.0f);
+    W_F32(D, 0.01f, 0.0f);
+    W_F32(2u * D, 0.02f, 0.0f);
+    W_F32((size_t)PD * D, w_std, 0.0f);
+    W_F32(PD, 0.01f, 0.0f);
+
+    for (uint32_t i = 0; i < h.n_double_blocks; ++i) {
+        off = align_up(off, QI_TDB3V_PAGE_ALIGN);
+        W_F32(6u * D, 0.02f, 0.0f);
+        W_F32(6u * D, 0.02f, 0.0f);
+        W_F32(HD, 0.0f, 1.0f);
+        W_F32(HD, 0.0f, 1.0f);
+        W_F32(HD, 0.0f, 1.0f);
+        W_F32(HD, 0.0f, 1.0f);
+
+        W_B3(3u * D, D, w_std);
+        W_B3(D,      D, w_std);
+        W_B3(M,      D, w_std);
+        W_B3(M,      D, w_std);
+        W_B3(D,      M, 1.0f / sqrtf((float)M));
+
+        W_B3(3u * D, D, w_std);
+        W_B3(D,      D, w_std);
+        W_B3(M,      D, w_std);
+        W_B3(M,      D, w_std);
+        W_B3(D,      M, 1.0f / sqrtf((float)M));
+    }
+
+    for (uint32_t i = 0; i < h.n_single_blocks; ++i) {
+        off = align_up(off, QI_TDB3V_PAGE_ALIGN);
+        W_F32(6u * D, 0.02f, 0.0f);
+        W_F32(HD, 0.0f, 1.0f);
+        W_F32(HD, 0.0f, 1.0f);
+
+        W_B3(3u * D, D, w_std);
+        W_B3(D,      D, w_std);
+        W_B3(M,      D, w_std);
+        W_B3(M,      D, w_std);
+        W_B3(D,      M, 1.0f / sqrtf((float)M));
+    }
+
+    off = align_up(off, QI_TDB3V_PAGE_ALIGN);
+    if (pad_file_to(f, off) != 0) goto fail;
+
+#undef W_F32
+#undef W_B3
+    fclose(f);
+    return 0;
+
+fail:
+    fclose(f);
+    remove(path);
+    return -5;
+}
+
+/* ============================================================================
+ * 5. DiT Forward Pass (Double-Stream MMDiT + Single-Stream DiT + Flash-as-RAM)
+ * ============================================================================ */
+
+static void compute_adaln_params(const float *t_vec, const float *mod_w,
+                                 uint32_t D, float *mod6 /* [6*D] */) {
+    /*
+     * Lightweight per-block adaLN modulation driven by SiLU(t_vec):
+     *   mod6[k*D + i] = mod_w[k*D + i] * silu(t_vec[i])
+     * Keeps adaLN ultra-fast (O(D)) while preserving timestep conditioning.
+     */
+    for (uint32_t i = 0; i < D; ++i) {
+        float tv = silu_f(t_vec[i]);
+        for (uint32_t k = 0; k < 6u; ++k) {
+            mod6[(size_t)k * D + i] = mod_w[(size_t)k * D + i] * tv;
+        }
+    }
+}
+
+static void split_qkv_and_norm(const float *qkv, uint32_t n_tokens,
+                               uint32_t n_heads, uint32_t head_dim,
+                               const float *q_norm, const float *k_norm,
+                               float eps, float *Q, float *K, float *V) {
+    const uint32_t D = n_heads * head_dim;
+    for (uint32_t t = 0; t < n_tokens; ++t) {
+        const float *src = qkv + (size_t)t * (3u * D);
+        float *qt = Q + (size_t)t * D;
+        float *kt = K + (size_t)t * D;
+        float *vt = V + (size_t)t * D;
+        memcpy(qt, src,            (size_t)D * sizeof(float));
+        memcpy(kt, src + D,        (size_t)D * sizeof(float));
+        memcpy(vt, src + 2u * D,   (size_t)D * sizeof(float));
+        for (uint32_t h = 0; h < n_heads; ++h) {
+            rms_norm_vec(qt + (size_t)h * head_dim, q_norm, head_dim, eps);
+            rms_norm_vec(kt + (size_t)h * head_dim, k_norm, head_dim, eps);
+        }
+    }
+}
+
+static void swiglu_inplace(float *gate, const float *up, size_t n) {
+    for (size_t i = 0; i < n; ++i) {
+        gate[i] = silu_f(gate[i]) * up[i];
+    }
+}
+
+static void evict_flash_pages(const qi_dit_model_t *m, size_t start, size_t len) {
+    if (!m->flash_stream || !m->mmap_base || len == 0u) return;
+    size_t page_start = start & ~(size_t)(QI_TDB3V_PAGE_ALIGN - 1u);
+    size_t page_end   = align_up(start + len, QI_TDB3V_PAGE_ALIGN);
+    if (page_end > m->mmap_size) page_end = m->mmap_size;
+    if (page_end > page_start) {
+        madvise((uint8_t *)m->mmap_base + page_start, page_end - page_start, MADV_DONTNEED);
+    }
+}
+
+int qi_dit_forward_step(const qi_dit_model_t *m,
+                        const float *img_latents,
+                        uint32_t n_frames, uint32_t grid_h, uint32_t grid_w,
+                        const float *txt_emb, uint32_t n_txt,
+                        float timestep,
+                        uint32_t n_threads,
+                        float *out_v_pred) {
+    if (!m || !img_latents || !txt_emb || !out_v_pred) return -1;
+
+    const qi_dit_header_t *h = &m->hdr;
+    const uint32_t D  = h->dim;
+    const uint32_t M  = h->mlp_dim;
+    const uint32_t HD = h->head_dim;
+    const uint32_t NH = h->n_heads;
+    const uint32_t PD = qi_dit_patch_dim(h);
+    const uint32_t n_img = n_frames * grid_h * grid_w;
+    const uint32_t n_all = n_txt + n_img;
+
+    /* Allocate unified scratch buffers ONCE per step */
+    const uint32_t max_in = (M > D) ? M : D;
+    const size_t lut_stride = (size_t)(max_in / 4u) * 16u;
+
+    float *joint    = (float *)malloc((size_t)n_all * D * sizeof(float));
+    float *norm_buf = (float *)malloc((size_t)n_all * D * sizeof(float));
+    float *qkv_buf  = (float *)malloc((size_t)n_all * (3u * D) * sizeof(float));
+    float *Q_buf    = (float *)malloc((size_t)n_all * D * sizeof(float));
+    float *K_buf    = (float *)malloc((size_t)n_all * D * sizeof(float));
+    float *V_buf    = (float *)malloc((size_t)n_all * D * sizeof(float));
+    float *attn_out = (float *)malloc((size_t)n_all * D * sizeof(float));
+    float *proj_out = (float *)malloc((size_t)n_all * D * sizeof(float));
+    float *mlp_gate = (float *)malloc((size_t)n_all * M * sizeof(float));
+    float *mlp_up   = (float *)malloc((size_t)n_all * M * sizeof(float));
+    float *t_vec    = (float *)malloc((size_t)D * sizeof(float));
+    float *t_mid    = (float *)malloc((size_t)D * sizeof(float));
+    float *mod6_a   = (float *)malloc((size_t)(6u * D) * sizeof(float));
+    float *mod6_b   = (float *)malloc((size_t)(6u * D) * sizeof(float));
+    int16_t *lut_sc = (int16_t *)malloc((size_t)n_all * lut_stride * sizeof(int16_t));
+    qi_rope4d_pos_t *pos = (qi_rope4d_pos_t *)malloc((size_t)n_all * sizeof(*pos));
+
+    if (!joint || !norm_buf || !qkv_buf || !Q_buf || !K_buf || !V_buf ||
+        !attn_out || !proj_out || !mlp_gate || !mlp_up || !t_vec || !t_mid ||
+        !mod6_a || !mod6_b || !lut_sc || !pos) {
+        free(joint); free(norm_buf); free(qkv_buf); free(Q_buf); free(K_buf); free(V_buf);
+        free(attn_out); free(proj_out); free(mlp_gate); free(mlp_up); free(t_vec); free(t_mid);
+        free(mod6_a); free(mod6_b); free(lut_sc); free(pos);
+        return -2;
+    }
+
+    /* 1. Build 4-Axis RoPE coordinates: [Text tokens (0,0,0,L), Image/Video tokens (T,H,W,0)] */
+    for (uint32_t i = 0; i < n_txt; ++i) {
+        pos[i].t = 0; pos[i].h = 0; pos[i].w = 0; pos[i].l = (int32_t)i;
+    }
+    uint32_t idx = n_txt;
+    for (uint32_t f = 0; f < n_frames; ++f) {
+        for (uint32_t y = 0; y < grid_h; ++y) {
+            for (uint32_t x = 0; x < grid_w; ++x) {
+                pos[idx].t = (int32_t)f;
+                pos[idx].h = (int32_t)y;
+                pos[idx].w = (int32_t)x;
+                pos[idx].l = 0;
+                idx++;
+            }
+        }
+    }
+
+    /* 2. Timestep embedding MLP: sin(t*1000) -> 256 -> D -> SiLU -> D */
+    float t_sin[256];
+    qi_dit_timestep_embed(timestep, t_sin);
+    fp32_linear_batch(m->time_w1, m->time_b1, t_sin, 1u, 256u, D, t_mid);
+    for (uint32_t i = 0; i < D; ++i) t_mid[i] = silu_f(t_mid[i]);
+    fp32_linear_batch(m->time_w2, m->time_b2, t_mid, 1u, D, D, t_vec);
+
+    /* 3. Project text & image/video latents into unified sequence `joint = [txt | img]` */
+    float *txt_h = joint;
+    float *img_h = joint + (size_t)n_txt * D;
+    fp32_linear_batch(m->txt_in_w, m->txt_in_b, txt_emb, n_txt, h->text_dim, D, txt_h);
+    fp32_linear_batch(m->img_in_w, m->img_in_b, img_latents, n_img, PD, D, img_h);
+
+    /* 4. Double-stream MMDiT Blocks (separate Text/Image Base-3 weights + Joint Attention) */
+    for (uint32_t l = 0; l < h->n_double_blocks; ++l) {
+        const qi_dit_double_block_t *blk = &m->double_blocks[l];
+        compute_adaln_params(t_vec, blk->txt_mod_w, D, mod6_a);
+        compute_adaln_params(t_vec, blk->img_mod_w, D, mod6_b);
+
+        /* Pre-attention adaLN modulation */
+        adaln_modulate_tokens(txt_h, n_txt, D, mod6_a + 0*D, mod6_a + 1*D, h->rms_eps, norm_buf);
+        adaln_modulate_tokens(img_h, n_img, D, mod6_b + 0*D, mod6_b + 1*D, h->rms_eps,
+                              norm_buf + (size_t)n_txt * D);
+
+        /* QKV via Base-3 Tiled GEMM (ZERO MUL!) */
+        qi_b3_gemm(&blk->txt_qkv, norm_buf, n_txt, NULL, qkv_buf, lut_sc, n_threads);
+        qi_b3_gemm(&blk->img_qkv, norm_buf + (size_t)n_txt * D, n_img, NULL,
+                   qkv_buf + (size_t)n_txt * (3u * D), lut_sc, n_threads);
+
+        /* Split + QK-Norm */
+        split_qkv_and_norm(qkv_buf, n_txt, NH, HD, blk->txt_q_norm, blk->txt_k_norm,
+                           h->rms_eps, Q_buf, K_buf, V_buf);
+        split_qkv_and_norm(qkv_buf + (size_t)n_txt * (3u * D), n_img, NH, HD,
+                           blk->img_q_norm, blk->img_k_norm, h->rms_eps,
+                           Q_buf + (size_t)n_txt * D, K_buf + (size_t)n_txt * D,
+                           V_buf + (size_t)n_txt * D);
+
+        /* 4-Axis RoPE across joint [Text | Image/Video] sequence */
+        qi_dit_apply_rope4d(Q_buf, n_all, NH, HD, pos, h->rope_theta);
+        qi_dit_apply_rope4d(K_buf, n_all, NH, HD, pos, h->rope_theta);
+
+        /* Bidirectional Tiled FlashAttention over unified [Text | Image/Video] stream */
+        qi_dit_tiled_attention(Q_buf, K_buf, V_buf, n_all, NH, HD, attn_out);
+
+        /* Output projections via Base-3 GEMM + gated residual */
+        qi_b3_gemm(&blk->txt_proj, attn_out, n_txt, NULL, proj_out, lut_sc, n_threads);
+        qi_b3_gemm(&blk->img_proj, attn_out + (size_t)n_txt * D, n_img, NULL,
+                   proj_out + (size_t)n_txt * D, lut_sc, n_threads);
+        gated_residual_add(txt_h, proj_out, mod6_a + 2*D, n_txt, D);
+        gated_residual_add(img_h, proj_out + (size_t)n_txt * D, mod6_b + 2*D, n_img, D);
+
+        /* SwiGLU FFN for Text stream via Base-3 GEMM */
+        adaln_modulate_tokens(txt_h, n_txt, D, mod6_a + 3*D, mod6_a + 4*D, h->rms_eps, norm_buf);
+        qi_b3_gemm(&blk->txt_mlp_gate, norm_buf, n_txt, NULL, mlp_gate, lut_sc, n_threads);
+        qi_b3_gemm(&blk->txt_mlp_up,   norm_buf, n_txt, NULL, mlp_up,   lut_sc, n_threads);
+        swiglu_inplace(mlp_gate, mlp_up, (size_t)n_txt * M);
+        qi_b3_gemm(&blk->txt_mlp_down, mlp_gate, n_txt, NULL, proj_out, lut_sc, n_threads);
+        gated_residual_add(txt_h, proj_out, mod6_a + 5*D, n_txt, D);
+
+        /* SwiGLU FFN for Image/Video stream via Base-3 GEMM */
+        adaln_modulate_tokens(img_h, n_img, D, mod6_b + 3*D, mod6_b + 4*D, h->rms_eps, norm_buf);
+        qi_b3_gemm(&blk->img_mlp_gate, norm_buf, n_img, NULL, mlp_gate, lut_sc, n_threads);
+        qi_b3_gemm(&blk->img_mlp_up,   norm_buf, n_img, NULL, mlp_up,   lut_sc, n_threads);
+        swiglu_inplace(mlp_gate, mlp_up, (size_t)n_img * M);
+        qi_b3_gemm(&blk->img_mlp_down, mlp_gate, n_img, NULL, proj_out, lut_sc, n_threads);
+        gated_residual_add(img_h, proj_out, mod6_b + 5*D, n_img, D);
+
+        evict_flash_pages(m, blk->mmap_start, blk->mmap_len);
+    }
+
+    /* 5. Single-stream DiT Blocks (unified [Text | Image/Video] Base-3 weights) */
+    for (uint32_t l = 0; l < h->n_single_blocks; ++l) {
+        const qi_dit_single_block_t *blk = &m->single_blocks[l];
+        compute_adaln_params(t_vec, blk->mod_w, D, mod6_a);
+
+        adaln_modulate_tokens(joint, n_all, D, mod6_a + 0*D, mod6_a + 1*D, h->rms_eps, norm_buf);
+        qi_b3_gemm(&blk->qkv, norm_buf, n_all, NULL, qkv_buf, lut_sc, n_threads);
+        split_qkv_and_norm(qkv_buf, n_all, NH, HD, blk->q_norm, blk->k_norm,
+                           h->rms_eps, Q_buf, K_buf, V_buf);
+
+        qi_dit_apply_rope4d(Q_buf, n_all, NH, HD, pos, h->rope_theta);
+        qi_dit_apply_rope4d(K_buf, n_all, NH, HD, pos, h->rope_theta);
+        qi_dit_tiled_attention(Q_buf, K_buf, V_buf, n_all, NH, HD, attn_out);
+
+        qi_b3_gemm(&blk->proj, attn_out, n_all, NULL, proj_out, lut_sc, n_threads);
+        gated_residual_add(joint, proj_out, mod6_a + 2*D, n_all, D);
+
+        adaln_modulate_tokens(joint, n_all, D, mod6_a + 3*D, mod6_a + 4*D, h->rms_eps, norm_buf);
+        qi_b3_gemm(&blk->mlp_gate, norm_buf, n_all, NULL, mlp_gate, lut_sc, n_threads);
+        qi_b3_gemm(&blk->mlp_up,   norm_buf, n_all, NULL, mlp_up,   lut_sc, n_threads);
+        swiglu_inplace(mlp_gate, mlp_up, (size_t)n_all * M);
+        qi_b3_gemm(&blk->mlp_down, mlp_gate, n_all, NULL, proj_out, lut_sc, n_threads);
+        gated_residual_add(joint, proj_out, mod6_a + 5*D, n_all, D);
+
+        evict_flash_pages(m, blk->mmap_start, blk->mmap_len);
+    }
+
+    /* 6. Final adaLN + FP32 linear projection back to packed latent velocity [n_img x PD] */
+    for (uint32_t i = 0; i < D; ++i) {
+        float tv = silu_f(t_vec[i]);
+        mod6_a[i]     = m->final_mod_w[i]     * tv;
+        mod6_a[D + i] = m->final_mod_w[D + i] * tv;
+    }
+    adaln_modulate_tokens(img_h, n_img, D, mod6_a, mod6_a + D, h->rms_eps, norm_buf);
+    fp32_linear_batch(m->final_proj_w, m->final_proj_b, norm_buf, n_img, D, PD, out_v_pred);
+
+    free(joint); free(norm_buf); free(qkv_buf); free(Q_buf); free(K_buf); free(V_buf);
+    free(attn_out); free(proj_out); free(mlp_gate); free(mlp_up); free(t_vec); free(t_mid);
+    free(mod6_a); free(mod6_b); free(lut_sc); free(pos);
+    return 0;
+}
+
+int qi_dit_denoise(const qi_dit_model_t *m,
+                   const float *txt_emb,
+                   uint32_t n_txt,
+                   const qi_dit_gen_params_t *params,
+                   float *out_latents,
+                   double *out_total_ms) {
+    if (!m || !txt_emb || !params || !out_latents) return -1;
+    if (params->width < 16u || params->height < 16u ||
+        (params->width % 16u) != 0u || (params->height % 16u) != 0u) {
+        return -2;
+    }
+
+    const uint32_t n_frames = (params->n_frames > 0u) ? params->n_frames : 1u;
+    const uint32_t steps    = (params->steps > 0u) ? params->steps : m->hdr.default_steps;
+    const uint32_t threads  = (params->n_threads > 0u) ? params->n_threads : 4u;
+    const uint32_t grid_h   = (params->height / 8u) / m->hdr.patch_size;
+    const uint32_t grid_w   = (params->width  / 8u) / m->hdr.patch_size;
+    const uint32_t n_img    = n_frames * grid_h * grid_w;
+    const uint32_t PD       = qi_dit_patch_dim(&m->hdr);
+    const size_t   n_elems  = (size_t)n_img * PD;
+
+    float *sigmas = (float *)malloc((size_t)(steps + 1u) * sizeof(float));
+    float *v_pred = (float *)malloc(n_elems * sizeof(float));
+    if (!sigmas || !v_pred) {
+        free(sigmas); free(v_pred);
+        return -3;
+    }
+
+    qi_dit_build_sigmas(steps, grid_h * grid_w, m->hdr.flow_shift, sigmas);
+
+    /* Initialize pure Gaussian noise latents from deterministic seed */
+    qi_rng_t rng;
+    rng_seed(&rng, params->seed);
+    rng_fill_normal(&rng, out_latents, n_elems, 1.0f);
+
+    /* Allow per-call flash_stream override on local shallow copy */
+    qi_dit_model_t m_run = *m;
+    m_run.flash_stream = params->flash_stream;
+
+    double t0 = qi_now_ms();
+    int rc = 0;
+
+    for (uint32_t s = 0; s < steps; ++s) {
+        if (params->progress_cb) {
+            if (params->progress_cb(s, steps, "dit_step", params->progress_ctx) != 0) {
+                rc = -10; /* Cancelled by caller */
+                break;
+            }
+        }
+        float sigma      = sigmas[s];
+        float sigma_next = sigmas[s + 1u];
+        float dt         = sigma_next - sigma; /* Negative: integrates from noise (1.0) -> clean (0.0) */
+
+        rc = qi_dit_forward_step(&m_run, out_latents, n_frames, grid_h, grid_w,
+                                 txt_emb, n_txt, sigma, threads, v_pred);
+        if (rc != 0) break;
+
+        for (size_t i = 0; i < n_elems; ++i) {
+            out_latents[i] += dt * v_pred[i];
+        }
+    }
+
+    if (rc == 0 && params->progress_cb) {
+        params->progress_cb(steps, steps, "dit_done", params->progress_ctx);
+    }
+
+    double t1 = qi_now_ms();
+    if (out_total_ms) *out_total_ms = t1 - t0;
+
+    free(sigmas);
+    free(v_pred);
+    return rc;
+}

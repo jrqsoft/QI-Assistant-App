@@ -15,6 +15,9 @@ object QiPrefs {
     private const val KEY_SELECTED_MODEL_ID = "selected_model_id"
     private const val KEY_RAM_CEILING_MB = "ram_ceiling_mb"
     private const val KEY_FLASH_BRIDGE_ENABLED = "flash_bridge_enabled"
+    private const val KEY_VISION_ENABLED = "vision_base3_enabled"
+    private const val KEY_VISION_DIT_PATH = "vision_base3_dit_path"
+    private const val KEY_VISION_VAE_PATH = "vision_base3_vae_path"
 
     /** 0 = Auto (1/8 RAM, anti-LMK); -1 = Livre (OS mmap sem eviction); >0 = teto manual em MiB */
     const val RAM_CEILING_AUTO = 0
@@ -107,5 +110,26 @@ object QiPrefs {
 
     fun setFlashBridgeEnabled(context: Context, enabled: Boolean) {
         prefs(context).edit().putBoolean(KEY_FLASH_BRIDGE_ENABLED, enabled).apply()
+    }
+
+    fun isVisionEnabled(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_VISION_ENABLED, false)
+
+    fun setVisionEnabled(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean(KEY_VISION_ENABLED, enabled).apply()
+    }
+
+    fun getVisionDitPath(context: Context): String? =
+        prefs(context).getString(KEY_VISION_DIT_PATH, null)
+
+    fun setVisionDitPath(context: Context, path: String?) {
+        prefs(context).edit().putString(KEY_VISION_DIT_PATH, path).apply()
+    }
+
+    fun getVisionVaePath(context: Context): String? =
+        prefs(context).getString(KEY_VISION_VAE_PATH, null)
+
+    fun setVisionVaePath(context: Context, path: String?) {
+        prefs(context).edit().putString(KEY_VISION_VAE_PATH, path).apply()
     }
 }
