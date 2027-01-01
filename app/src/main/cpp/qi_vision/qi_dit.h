@@ -31,19 +31,19 @@ extern "C" {
 #endif
 
 #define QI_TDB3V_MAGIC       "QITDB3V"
-#define QI_TDB3V_VERSION     1u
+#define QI_TDB3V_VERSION     2u
 #define QI_TDB3V_PAGE_ALIGN  4096u
 
 typedef enum {
-    QI_DIT_ARCH_FLUX2_KLEIN = 0, /* MMDiT double + single blocks (e.g. FLUX.2 Klein 4B) */
-    QI_DIT_ARCH_S3_DIT      = 1, /* Pure single-stream DiT (e.g. Z-Image Turbo) */
+    QI_DIT_ARCH_FLUX2_KLEIN = 0, /* MMDiT double + parallel single blocks (FLUX.2 Klein 4B) */
+    QI_DIT_ARCH_S3_DIT      = 1, /* Pure single-stream DiT (Z-Image Turbo) */
     QI_DIT_ARCH_VIDEO_DIT   = 2  /* Spatio-temporal 3D/4D RoPE Video DiT */
 } qi_dit_arch_t;
 
 /* 4 KB-aligned binary header for .tdb3v Vision DiT files */
 typedef struct {
     char     magic[8];          /* "QITDB3V\0" */
-    uint32_t version;           /* QI_TDB3V_VERSION */
+    uint32_t version;           /* QI_TDB3V_VERSION (2) */
     uint32_t arch;              /* qi_dit_arch_t */
     uint32_t b3_fmt;            /* qi_b3_fmt_t (0 = B3_27, 1 = B3_9) */
     uint32_t dim;               /* Hidden dim D (multiple of 64, e.g. 3072) */
@@ -56,26 +56,25 @@ typedef struct {
     uint32_t latent_channels;   /* VAE latent channels (e.g. 32 for Flux2, 16 for Z-Image) */
     uint32_t patch_size;        /* Spatial patch size on latents (e.g. 2 -> patch_dim=ch*4) */
     uint32_t default_steps;     /* Distilled step count (e.g. 4 for Klein, 8 for Z-Image) */
-    float    rope_theta;        /* RoPE base theta (e.g. 2000.0 or 10000.0) */
+    float    rope_theta;        /* RoPE base theta (e.g. 2000.0 for Flux2) */
     float    rms_eps;           /* RMSNorm / QK-Norm epsilon (e.g. 1e-6) */
-    float    vae_scale;         /* VAE latent scaling factor (e.g. 0.3611) */
-    float    vae_shift;         /* VAE latent shift factor (e.g. 0.1159) */
+    float    vae_scale;         /* VAE latent scaling factor (0 = BN in .tdb3vae, >0 = scalar) */
+    float    vae_shift;         /* VAE latent shift factor */
     float    flow_shift;        /* FlowMatch shift (0 = Flux2 empirical mu, >0 = fixed shift) */
     uint32_t flags;             /* Feature flags */
     uint64_t data_offset;       /* Byte offset to 4 KB-aligned tensor payload */
     uint64_t total_bytes;       /* Total file size in bytes */
-    uint64_t vae_offset;        /* Optional embedded VAE section offset (0 = external/analytic) */
+    uint64_t vae_offset;        /* Optional embedded VAE section offset (0 = external) */
     uint64_t vae_bytes;         /* Optional embedded VAE section bytes */
 } qi_dit_header_t;
 
 #define QI_TDB3V_FLAG_HAS_EMBEDDED_VAE (1u << 0)
 #define QI_TDB3V_FLAG_VIDEO_CAPABLE    (1u << 1)
+#define QI_TDB3V_FLAG_PARALLEL_SINGLE  (1u << 2)
 
 /* Double-stream MMDiT block (Image stream + Text stream with joint attention) */
 typedef struct {
-    /* Sensitive modulation & QK-Norm weights (FP32) */
-    const float *img_mod_w;    /* [6 * dim] adaLN shift/scale/gate (pre-projected or linear) */
-    const float *txt_mod_w;    /* [6 * dim] */
+    /* QK-Norm weights (FP32) */
     const float *img_q_norm;   /* [head_dim] */
     const float *img_k_norm;   /* [head_dim] */
     const float *txt_q_norm;   /* [head_dim] */
@@ -99,17 +98,16 @@ typedef struct {
     size_t       mmap_len;
 } qi_dit_double_block_t;
 
-/* Single-stream DiT block (Unified [Text, Image/Video] sequence) */
+/* Single-stream DiT block (Unified [Text, Image/Video] sequence, FLUX.2 parallel Attn||SwiGLU) */
 typedef struct {
-    const float *mod_w;        /* [6 * dim] adaLN shift/scale/gate */
     const float *q_norm;       /* [head_dim] */
     const float *k_norm;       /* [head_dim] */
 
     qi_b3_mat_t  qkv;          /* [3*dim x dim] */
-    qi_b3_mat_t  proj;         /* [dim x dim] */
+    qi_b3_mat_t  proj;         /* [dim x dim]    (cols 0..D-1 of to_out) */
     qi_b3_mat_t  mlp_gate;     /* [mlp_dim x dim] */
     qi_b3_mat_t  mlp_up;       /* [mlp_dim x dim] */
-    qi_b3_mat_t  mlp_down;     /* [dim x mlp_dim] */
+    qi_b3_mat_t  mlp_down;     /* [dim x mlp_dim] (cols D..D+M-1 of to_out) */
 
     size_t       mmap_start;
     size_t       mmap_len;
@@ -123,18 +121,24 @@ typedef struct {
     size_t                 mmap_size;
     int                    flash_stream; /* 1 = evict finished blocks via MADV_DONTNEED */
 
-    /* Input/Time/Output FP32 heads (<2% of total weights) */
-    const float           *img_in_w;     /* [dim x patch_dim] */
-    const float           *img_in_b;     /* [dim] */
-    const float           *txt_in_w;     /* [dim x text_dim] */
-    const float           *txt_in_b;     /* [dim] */
-    const float           *time_w1;      /* [dim x 256] */
-    const float           *time_b1;      /* [dim] */
-    const float           *time_w2;      /* [dim x dim] */
-    const float           *time_b2;      /* [dim] */
-    const float           *final_mod_w;  /* [2 * dim] */
-    const float           *final_proj_w; /* [patch_dim x dim] */
-    const float           *final_proj_b; /* [patch_dim] */
+    /* Input/Time/Shared-Modulation/Output heads (FP32/FP16 lossless) */
+    const float           *img_in_w;         /* FP32 [dim x patch_dim] */
+    const float           *img_in_b;         /* FP32 [dim] */
+    const uint16_t        *txt_in_w;         /* FP16 [dim x text_dim] */
+    const float           *txt_in_b;         /* FP32 [dim] */
+    const float           *time_w1;          /* FP32 [dim x 256] */
+    const float           *time_b1;          /* FP32 [dim] */
+    const float           *time_w2;          /* FP32 [dim x dim] */
+    const float           *time_b2;          /* FP32 [dim] */
+    const uint16_t        *double_mod_img_w; /* FP16 [6*dim x dim] (shift1,scale1,gate1,shift2,scale2,gate2) */
+    const uint16_t        *double_mod_txt_w; /* FP16 [6*dim x dim] */
+    const uint16_t        *single_mod_w;     /* FP16 [3*dim x dim] (shift,scale,gate) */
+    const uint16_t        *final_mod_w;      /* FP16 [2*dim x dim] (scale,shift) — FLUX.2 order! */
+    const float           *final_proj_w;     /* FP32 [patch_dim x dim] */
+    const float           *final_proj_b;     /* FP32 [patch_dim] */
+
+    size_t                 global_mod_start; /* Page range of txt_in + global mod matrices for MADV_DONTNEED */
+    size_t                 global_mod_len;
 
     qi_dit_double_block_t *double_blocks;
     qi_dit_single_block_t *single_blocks;

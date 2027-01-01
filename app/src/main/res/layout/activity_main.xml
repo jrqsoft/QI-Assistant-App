@@ -649,32 +649,62 @@
                 android:textColor="@color/qi_emerald"
                 android:textSize="11.5sp" />
 
+            <Button
+                android:id="@+id/btn_vision_auto_install"
+                android:layout_width="match_parent"
+                android:layout_height="40dp"
+                android:layout_marginTop="10dp"
+                android:background="@drawable/bg_btn_emerald"
+                android:text="📥 Baixar &amp; Converter FLUX.2-klein-4B (Automático)"
+                android:textAllCaps="false"
+                android:textColor="#060D1A"
+                android:textSize="12.5sp"
+                android:textStyle="bold" />
+
+            <ProgressBar
+                android:id="@+id/pb_vision_setup"
+                style="?android:attr/progressBarStyleHorizontal"
+                android:layout_width="match_parent"
+                android:layout_height="10dp"
+                android:layout_marginTop="8dp"
+                android:max="100"
+                android:progress="0"
+                android:visibility="gone" />
+
+            <TextView
+                android:id="@+id/tv_vision_setup_info"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:textColor="@color/qi_cyan"
+                android:textSize="11.5sp"
+                android:visibility="gone" />
+
             <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="10dp"
+                android:layout_marginTop="8dp"
                 android:orientation="horizontal">
 
                 <Button
                     android:id="@+id/btn_vision_create_mini"
                     android:layout_width="0dp"
-                    android:layout_height="38dp"
+                    android:layout_height="36dp"
                     android:layout_weight="1"
-                    android:background="@drawable/bg_btn_primary"
-                    android:text="⚡ Criar Mini Base-3"
+                    android:background="@drawable/bg_btn_secondary"
+                    android:text="⚡ Mini (Teste)"
                     android:textAllCaps="false"
-                    android:textColor="#060D1A"
-                    android:textSize="12sp"
-                    android:textStyle="bold" />
+                    android:textColor="@color/qi_text_primary"
+                    android:textSize="12sp" />
 
                 <Button
                     android:id="@+id/btn_vision_import"
                     android:layout_width="0dp"
-                    android:layout_height="38dp"
+                    android:layout_height="36dp"
                     android:layout_marginStart="6dp"
                     android:layout_weight="1.1"
                     android:background="@drawable/bg_btn_secondary"
-                    android:text="📂 Importar .tdb3v"
+                    android:text="📂 Importar"
                     android:textAllCaps="false"
                     android:textColor="@color/qi_text_primary"
                     android:textSize="12sp" />
@@ -682,7 +712,7 @@
                 <Button
                     android:id="@+id/btn_vision_delete"
                     android:layout_width="wrap_content"
-                    android:layout_height="38dp"
+                    android:layout_height="36dp"
                     android:layout_marginStart="6dp"
                     android:background="@drawable/bg_btn_secondary"
                     android:paddingHorizontal="10dp"

@@ -60,6 +60,20 @@ static const char *match_prefix_phrase(const char *folded, const char *const *ph
     return NULL;
 }
 
+static void copy_trimmed_prompt(const char *src, char *dst, size_t cap) {
+    if (!dst || cap == 0u) return;
+    if (!src) { dst[0] = '\0'; return; }
+    while (*src == ' ' || *src == '\t' || *src == '"' || *src == '\'') src++;
+    size_t len = strlen(src);
+    while (len > 0u && (src[len - 1u] == ' ' || src[len - 1u] == '\t' ||
+                        src[len - 1u] == '"' || src[len - 1u] == '\'')) {
+        len--;
+    }
+    if (len >= cap) len = cap - 1u;
+    memcpy(dst, src, len);
+    dst[len] = '\0';
+}
+
 qi_vision_intent_t qi_vision_detect_intent(const char *utf8_prompt,
                                            char *clean_prompt,
                                            size_t clean_cap) {
@@ -81,7 +95,7 @@ qi_vision_intent_t qi_vision_detect_intent(const char *utf8_prompt,
                                             sizeof(video_triggers) / sizeof(video_triggers[0]));
     if (after) {
         if (clean_prompt && clean_cap > 0u) {
-            snprintf(clean_prompt, clean_cap, "%s", (*after != '\0') ? after : utf8_prompt);
+            copy_trimmed_prompt((*after != '\0') ? after : utf8_prompt, clean_prompt, clean_cap);
         }
         return QI_VISION_INTENT_VIDEO;
     }
@@ -101,7 +115,7 @@ qi_vision_intent_t qi_vision_detect_intent(const char *utf8_prompt,
                                 sizeof(image_triggers) / sizeof(image_triggers[0]));
     if (after) {
         if (clean_prompt && clean_cap > 0u) {
-            snprintf(clean_prompt, clean_cap, "%s", (*after != '\0') ? after : utf8_prompt);
+            copy_trimmed_prompt((*after != '\0') ? after : utf8_prompt, clean_prompt, clean_cap);
         }
         return QI_VISION_INTENT_IMAGE;
     }
@@ -117,14 +131,23 @@ int qi_vision_run_oneshot(const char *tdb3v_path,
                           qi_vision_progress_fn progress_cb,
                           void *progress_ctx,
                           qi_vision_stats_t *out_stats) {
-    if (!tdb3v_path || !req || !output_path) return -1;
-    qi_vision_ctx_t *ctx = qi_vision_open_with_vae(tdb3v_path, tdb3vae_path);
-    if (!ctx) return -2;
+    return qi_vision_generate_3stage_to_file(NULL, tdb3v_path, tdb3vae_path,
+                                             prompt, req, output_path,
+                                             progress_cb, progress_ctx, out_stats);
+}
 
-    int rc = qi_vision_generate_to_file(ctx, prompt, req, output_path,
-                                        progress_cb, progress_ctx, out_stats);
-    qi_vision_close(ctx); /* Immediate munmap — 0 residual RAM beside QI-Base3-LLM! */
-    return rc;
+int qi_vision_run_oneshot_3stage(const char *tdb3t_path,
+                                 const char *tdb3v_path,
+                                 const char *tdb3vae_path,
+                                 const char *prompt,
+                                 const qi_vision_request_t *req,
+                                 const char *output_path,
+                                 qi_vision_progress_fn progress_cb,
+                                 void *progress_ctx,
+                                 qi_vision_stats_t *out_stats) {
+    return qi_vision_generate_3stage_to_file(tdb3t_path, tdb3v_path, tdb3vae_path,
+                                             prompt, req, output_path,
+                                             progress_cb, progress_ctx, out_stats);
 }
 
 int qi_vision_dynmod_load(const char *so_path, qi_vision_dynmod_t *out_mod) {
@@ -135,17 +158,19 @@ int qi_vision_dynmod_load(const char *so_path, qi_vision_dynmod_t *out_mod) {
     if (!h) return -2;
 
     out_mod->dl_handle        = h;
-    *(void **)(&out_mod->open_with_vae)    = dlsym(h, "qi_vision_open_with_vae");
-    *(void **)(&out_mod->close_fn)         = dlsym(h, "qi_vision_close");
-    *(void **)(&out_mod->backend_info)     = dlsym(h, "qi_vision_backend_info");
-    *(void **)(&out_mod->describe_model)   = dlsym(h, "qi_vision_describe_model");
-    *(void **)(&out_mod->cancel_fn)        = dlsym(h, "qi_vision_cancel");
-    *(void **)(&out_mod->generate_to_file) = dlsym(h, "qi_vision_generate_to_file");
-    *(void **)(&out_mod->detect_intent)    = dlsym(h, "qi_vision_detect_intent");
-    *(void **)(&out_mod->run_oneshot)      = dlsym(h, "qi_vision_run_oneshot");
+    *(void **)(&out_mod->open_with_vae)      = dlsym(h, "qi_vision_open_with_vae");
+    *(void **)(&out_mod->close_fn)           = dlsym(h, "qi_vision_close");
+    *(void **)(&out_mod->backend_info)       = dlsym(h, "qi_vision_backend_info");
+    *(void **)(&out_mod->describe_model)     = dlsym(h, "qi_vision_describe_model");
+    *(void **)(&out_mod->cancel_fn)          = dlsym(h, "qi_vision_cancel");
+    *(void **)(&out_mod->generate_to_file)   = dlsym(h, "qi_vision_generate_to_file");
+    *(void **)(&out_mod->detect_intent)      = dlsym(h, "qi_vision_detect_intent");
+    *(void **)(&out_mod->run_oneshot)        = dlsym(h, "qi_vision_run_oneshot");
+    *(void **)(&out_mod->run_oneshot_3stage) = dlsym(h, "qi_vision_run_oneshot_3stage");
+    *(void **)(&out_mod->flush_buffers)      = dlsym(h, "qi_vision_flush_buffers");
 
     if (!out_mod->open_with_vae || !out_mod->close_fn || !out_mod->generate_to_file ||
-        !out_mod->detect_intent || !out_mod->run_oneshot) {
+        !out_mod->detect_intent || !out_mod->run_oneshot || !out_mod->run_oneshot_3stage) {
         dlclose(h);
         memset(out_mod, 0, sizeof(*out_mod));
         return -3;
@@ -155,6 +180,7 @@ int qi_vision_dynmod_load(const char *so_path, qi_vision_dynmod_t *out_mod) {
 
 void qi_vision_dynmod_unload(qi_vision_dynmod_t *mod) {
     if (!mod) return;
+    if (mod->flush_buffers) mod->flush_buffers();
     if (mod->dl_handle) dlclose(mod->dl_handle);
     memset(mod, 0, sizeof(*mod));
 }

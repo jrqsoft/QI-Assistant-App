@@ -14,6 +14,7 @@ import android.provider.Settings
 import android.text.InputType
 import android.text.format.Formatter
 import android.view.View
+import android.view.WindowManager
 import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
@@ -37,10 +38,11 @@ import java.io.FileOutputStream
  *  - Ponte Duas Cabeças: injeta memória do Flash (.tdbl) + histórico recente na Cabeça Pensante
  *  - Cérebros Certificados (QI-Certification) + Modo Infantil / Família com PIN
  */
-class MainActivity : AppCompatActivity(), QiEngine.Listener, QiModelManager.Listener {
+class MainActivity : AppCompatActivity(), QiEngine.Listener, QiModelManager.Listener, QiVisionManager.Listener {
 
     private lateinit var engine: QiEngine
     private lateinit var modelManager: QiModelManager
+    private lateinit var visionManager: QiVisionManager
 
     // Flash / RAM metrics + Export/Import
     private lateinit var tvLessonsCount: TextView
@@ -95,6 +97,9 @@ class MainActivity : AppCompatActivity(), QiEngine.Listener, QiModelManager.List
     // Optional Base-3 Vision module card
     private lateinit var switchVisionEnabled: Switch
     private lateinit var tvVisionStatus: TextView
+    private lateinit var btnVisionAutoInstall: Button
+    private lateinit var pbVisionSetup: ProgressBar
+    private lateinit var tvVisionSetupInfo: TextView
     private lateinit var btnVisionCreateMini: Button
     private lateinit var btnVisionImport: Button
     private lateinit var btnVisionDelete: Button
@@ -142,9 +147,11 @@ class MainActivity : AppCompatActivity(), QiEngine.Listener, QiModelManager.List
 
         engine = QiEngine.getInstance(this)
         modelManager = QiModelManager.getInstance(this)
+        visionManager = QiVisionManager.getInstance(this)
 
         engine.addListener(this)
         modelManager.addListener(this)
+        visionManager.addListener(this)
         engine.ensureInitialized()
 
         bindViews()
@@ -159,20 +166,23 @@ class MainActivity : AppCompatActivity(), QiEngine.Listener, QiModelManager.List
         populateModelList(modelManager.catalog)
         refreshAllUi()
 
-        // Busca silenciosamente o catálogo atualizado no repositório
+        // Busca silenciosamente os catálogos atualizados no repositório (LLM + Vision)
         modelManager.fetchCatalogFromRepo()
+        visionManager.fetchCatalogFromRepo()
         fetchCertifiedPacks(silent = true)
     }
 
     override fun onResume() {
         super.onResume()
         refreshAllUi()
+        refreshVisionUi()
         engine.refreshStatus()
     }
 
     override fun onDestroy() {
         engine.removeListener(this)
         modelManager.removeListener(this)
+        visionManager.removeListener(this)
         super.onDestroy()
     }
 
@@ -231,6 +241,9 @@ class MainActivity : AppCompatActivity(), QiEngine.Listener, QiModelManager.List
 
         switchVisionEnabled = findViewById(R.id.switch_vision_enabled)
         tvVisionStatus = findViewById(R.id.tv_vision_status)
+        btnVisionAutoInstall = findViewById(R.id.btn_vision_auto_install)
+        pbVisionSetup = findViewById(R.id.pb_vision_setup)
+        tvVisionSetupInfo = findViewById(R.id.tv_vision_setup_info)
         btnVisionCreateMini = findViewById(R.id.btn_vision_create_mini)
         btnVisionImport = findViewById(R.id.btn_vision_import)
         btnVisionDelete = findViewById(R.id.btn_vision_delete)
@@ -468,6 +481,48 @@ class MainActivity : AppCompatActivity(), QiEngine.Listener, QiModelManager.List
             refreshVisionUi()
         }
 
+        btnVisionAutoInstall.setOnClickListener {
+            val spec = visionManager.catalog.firstOrNull() ?: return@setOnClickListener
+            if (visionManager.isRunning()) {
+                visionManager.cancelSetup()
+                Toast.makeText(this, "Pausando download/conversão... progresso salvo no Flash.", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            if (visionManager.isFullyInstalled(spec)) {
+                QiPrefs.setVisionVaePath(this, visionManager.vaeVaultFile(spec).absolutePath)
+                QiPrefs.setVisionDitPath(this, visionManager.ditVaultFile(spec).absolutePath)
+                QiPrefs.setVisionQwen3Path(this, visionManager.qwen3VaultFile(spec).absolutePath)
+                QiPrefs.setVisionEnabled(this, true)
+                switchVisionEnabled.isChecked = true
+                QiVisionModule.ensureEnabledFromPrefs(this)
+                refreshVisionUi()
+                Toast.makeText(this, "✅ FLUX.2-klein-4B Base-3 já instalado e ativado! Teste no chat da QIzinha.", Toast.LENGTH_LONG).show()
+                return@setOnClickListener
+            }
+            val doneStages = visionManager.installedStageCount(spec)
+            val actionTitle = if (doneStages > 0) "▶️ Retomar FLUX.2-klein-4B ($doneStages/3 prontos)" else "📸 Instalar FLUX.2-klein-4B Base-3"
+            AlertDialog.Builder(this)
+                .setTitle(actionTitle)
+                .setMessage(
+                    "Tudo no automático em 3 etapas sequenciais:\n\n" +
+                        "1️⃣ AutoencoderKL VAE → .tdb3vae (~160 MB)\n" +
+                        "2️⃣ FLUX.2-klein-4B DiT → .tdb3v (~2,6 GB)\n" +
+                        "3️⃣ Qwen3-4B Texto → .tdb3t (~2,4 GB)\n\n" +
+                        "• Apaga os .safetensors brutos após cada etapa\n" +
+                        "• Espaço final: ~5,2 GB (precisa ~9 GB livres agora)\n" +
+                        "• Pode pausar e retomar depois sem perder nada\n" +
+                        "• RAM volta a 0 B após cada foto gerada!\n\n" +
+                        "Recomendado estar no Wi-Fi."
+                )
+                .setPositiveButton(if (doneStages > 0) "▶️ Retomar Agora" else "🚀 Iniciar Agora") { _, _ ->
+                    window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                    visionManager.startAutomaticSetup(spec)
+                    refreshVisionUi()
+                }
+                .setNegativeButton("Cancelar", null)
+                .show()
+        }
+
         btnVisionCreateMini.setOnClickListener {
             btnVisionCreateMini.isEnabled = false
             tvVisionStatus.text = "⏳ Criando arquivo Flash-as-RAM Mini Base-3 (B3-9)..."
@@ -497,15 +552,21 @@ class MainActivity : AppCompatActivity(), QiEngine.Listener, QiModelManager.List
         btnVisionDelete.setOnClickListener {
             val ditPath = QiPrefs.getVisionDitPath(this)
             val vaePath = QiPrefs.getVisionVaePath(this)
+            val qwenPath = QiPrefs.getVisionQwen3Path(this)
+            visionManager.catalog.forEach { visionManager.deleteAllVisionFiles(it) }
             QiVisionModule.disable()
             QiPrefs.setVisionEnabled(this, false)
             QiPrefs.setVisionDitPath(this, null)
             QiPrefs.setVisionVaePath(this, null)
+            QiPrefs.setVisionQwen3Path(this, null)
             if (!ditPath.isNullOrBlank()) File(ditPath).delete()
             if (!vaePath.isNullOrBlank()) File(vaePath).delete()
+            if (!qwenPath.isNullOrBlank()) File(qwenPath).delete()
             switchVisionEnabled.isChecked = false
+            pbVisionSetup.visibility = View.GONE
+            tvVisionSetupInfo.visibility = View.GONE
             refreshVisionUi()
-            Toast.makeText(this, "Arquivos Base-3 Vision removidos (0 B RAM).", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "Arquivos Base-3 Vision removidos e buffers limpos (0 B RAM).", Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -513,6 +574,37 @@ class MainActivity : AppCompatActivity(), QiEngine.Listener, QiModelManager.List
         val enabled = QiPrefs.isVisionEnabled(this)
         val ditPath = QiPrefs.getVisionDitPath(this)?.takeIf { File(it).exists() }
         val vaePath = QiPrefs.getVisionVaePath(this)?.takeIf { File(it).exists() }
+        val qwenPath = QiPrefs.getVisionQwen3Path(this)?.takeIf { File(it).exists() }
+
+        val spec = visionManager.catalog.firstOrNull()
+        val running = visionManager.isRunning()
+        if (running) {
+            btnVisionAutoInstall.text = "⏹️ Pausar Download / Conversão FLUX.2"
+            btnVisionAutoInstall.setBackgroundResource(R.drawable.bg_btn_danger)
+            btnVisionCreateMini.isEnabled = false
+            btnVisionImport.isEnabled = false
+            pbVisionSetup.visibility = View.VISIBLE
+            tvVisionSetupInfo.visibility = View.VISIBLE
+            visionManager.lastProgress?.let { p ->
+                pbVisionSetup.progress = p.percent
+                tvVisionSetupInfo.text = "${p.stageTitle}\n${p.detail}"
+            }
+        } else {
+            btnVisionCreateMini.isEnabled = true
+            btnVisionImport.isEnabled = true
+            if (spec != null && visionManager.isFullyInstalled(spec)) {
+                btnVisionAutoInstall.text = "✅ FLUX.2-klein-4B Base-3 Instalado (3/3)"
+                btnVisionAutoInstall.setBackgroundResource(R.drawable.bg_btn_primary)
+            } else if (spec != null && visionManager.installedStageCount(spec) > 0) {
+                val n = visionManager.installedStageCount(spec)
+                btnVisionAutoInstall.text = "▶️ Retomar FLUX.2-klein-4B ($n/3 prontos)"
+                btnVisionAutoInstall.setBackgroundResource(R.drawable.bg_btn_emerald)
+            } else {
+                btnVisionAutoInstall.text = "📥 Baixar & Converter FLUX.2-klein-4B (Automático)"
+                btnVisionAutoInstall.setBackgroundResource(R.drawable.bg_btn_emerald)
+            }
+        }
+
         if (!enabled) {
             tvVisionStatus.text = if (ditPath != null) {
                 val sz = Formatter.formatShortFileSize(this, File(ditPath).length())
@@ -523,12 +615,14 @@ class MainActivity : AppCompatActivity(), QiEngine.Listener, QiModelManager.List
             return
         }
         if (ditPath == null) {
-            tvVisionStatus.text = "⚠️ Ativado, mas sem arquivo .tdb3v. Crie o Mini ou importe um modelo."
+            tvVisionStatus.text = "⚠️ Ativado, mas sem arquivo .tdb3v. Baixe o FLUX.2 acima ou crie o Mini."
         } else {
             QiVisionModule.ensureEnabledFromPrefs(this)
             val sz = Formatter.formatShortFileSize(this, File(ditPath).length())
+            val qTag = if (qwenPath != null) " + Qwen3(.tdb3t)" else ""
             val vaeTag = if (vaePath != null) " + VAE(.tdb3vae)" else ""
-            tvVisionStatus.text = "✅ Ativo: ${File(ditPath).name} ($sz)$vaeTag · ${QiVisionModule.backendInfo()}"
+            val modeTag = if (QiVisionModule.isFullFlux2Ready()) "384px Real" else "Mini Teste"
+            tvVisionStatus.text = "✅ Ativo ($modeTag): ${File(ditPath).name} ($sz)$qTag$vaeTag · ${QiVisionModule.backendInfo()}"
         }
     }
 
@@ -545,6 +639,14 @@ class MainActivity : AppCompatActivity(), QiEngine.Listener, QiModelManager.List
                 } ?: throw IllegalStateException("Não foi possível ler o arquivo.")
 
                 when {
+                    lower.endsWith(".tdb3t") -> {
+                        QiPrefs.setVisionQwen3Path(this, localFile.absolutePath)
+                        runOnUiThread {
+                            QiVisionModule.ensureEnabledFromPrefs(this)
+                            refreshVisionUi()
+                            Toast.makeText(this, "🧠 Encoder Qwen3 Base-3 ($name) vinculado!", Toast.LENGTH_LONG).show()
+                        }
+                    }
                     lower.endsWith(".tdb3vae") -> {
                         QiPrefs.setVisionVaePath(this, localFile.absolutePath)
                         runOnUiThread {
@@ -1090,6 +1192,43 @@ class MainActivity : AppCompatActivity(), QiEngine.Listener, QiModelManager.List
 
     override fun onCatalogUpdated(models: List<QiModelSpec>, fromNetwork: Boolean) {
         populateModelList(models)
+    }
+
+    // ---- QiVisionManager.Listener ----
+    override fun onVisionCatalogUpdated(models: List<QiVisionModelSpec>, fromNetwork: Boolean) {
+        refreshVisionUi()
+    }
+
+    override fun onVisionSetupProgress(progress: QiVisionSetupProgress) {
+        if (progress.active) {
+            pbVisionSetup.visibility = View.VISIBLE
+            pbVisionSetup.progress = progress.percent
+            tvVisionSetupInfo.visibility = View.VISIBLE
+            tvVisionSetupInfo.setTextColor(ContextCompat.getColor(this, R.color.qi_cyan))
+            tvVisionSetupInfo.text = "${progress.stageTitle}\n${progress.detail}"
+            btnVisionAutoInstall.text = "⏹️ Pausar Download / Conversão FLUX.2"
+            btnVisionAutoInstall.setBackgroundResource(R.drawable.bg_btn_danger)
+            btnVisionCreateMini.isEnabled = false
+            btnVisionImport.isEnabled = false
+        } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            pbVisionSetup.visibility = View.GONE
+            tvVisionSetupInfo.visibility = View.VISIBLE
+            if (progress.completed) {
+                tvVisionSetupInfo.setTextColor(ContextCompat.getColor(this, R.color.qi_emerald))
+                tvVisionSetupInfo.text = "${progress.stageTitle}\n${progress.detail}"
+                switchVisionEnabled.isChecked = true
+                Toast.makeText(
+                    this,
+                    "📸 FLUX.2-klein-4B Base-3 pronto! Abra a bolha e peça uma imagem real.",
+                    Toast.LENGTH_LONG
+                ).show()
+            } else {
+                tvVisionSetupInfo.setTextColor(ContextCompat.getColor(this, R.color.qi_amber))
+                tvVisionSetupInfo.text = "${progress.stageTitle}\n${progress.detail}"
+            }
+            refreshVisionUi()
+        }
     }
 
     private fun dp(value: Int): Int =

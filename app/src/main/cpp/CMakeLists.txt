@@ -58,6 +58,7 @@ set(QI_VISION_DIR "${CMAKE_CURRENT_SOURCE_DIR}/qi_vision")
 add_library(qi_b3_vision SHARED
     "${QI_VISION_DIR}/qi_b3_gemm.c"
     "${QI_VISION_DIR}/qi_dit.c"
+    "${QI_VISION_DIR}/qi_qwen3_enc.c"
     "${QI_VISION_DIR}/qi_vae.c"
     "${QI_VISION_DIR}/qi_vae_model.c"
     "${QI_VISION_DIR}/qi_convert.c"

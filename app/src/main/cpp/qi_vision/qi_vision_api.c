@@ -5,12 +5,16 @@
 
 #include "qi_vision_api.h"
 #include "qi_dit.h"
+#include "qi_qwen3_enc.h"
 #include "qi_vae.h"
 #include "qi_vae_model.h"
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__linux__) || defined(__ANDROID__)
+#  include <malloc.h>
+#endif
 
 struct qi_vision_ctx {
     qi_dit_model_t model;
@@ -28,9 +32,19 @@ typedef struct {
 static int progress_bridge_cb(uint32_t step, uint32_t total,
                               const char *stage, void *arg) {
     progress_bridge_t *pb = (progress_bridge_t *)arg;
-    if (atomic_load(&pb->ctx->cancelled)) return 1;
+    if (pb->ctx && atomic_load(&pb->ctx->cancelled)) return 1;
     if (pb->user_cb) return pb->user_cb(step, total, stage, pb->user_ctx);
     return 0;
+}
+
+void qi_vision_flush_buffers(void) {
+    /* Tear down persistent worker threads & return freed pages back to the OS */
+    qi_b3_pool_shutdown();
+#if defined(__ANDROID__) && defined(M_PURGE)
+    mallopt(M_PURGE, 0);
+#elif defined(__GLIBC__)
+    malloc_trim(0);
+#endif
 }
 
 qi_vision_ctx_t *qi_vision_open_with_vae(const char *tdb3v_path, const char *tdb3vae_path) {
@@ -62,6 +76,7 @@ void qi_vision_close(qi_vision_ctx_t *ctx) {
     if (ctx->has_vae) qi_vae_model_close(&ctx->vae);
     qi_dit_close(&ctx->model);
     free(ctx);
+    qi_vision_flush_buffers();
 }
 
 const char *qi_vision_backend_info(void) {
@@ -155,12 +170,15 @@ int qi_vision_generate_rgba(qi_vision_ctx_t *ctx,
     if (rc == 0) {
         const size_t frame_rgba_bytes = (size_t)W * H * 4u;
         for (uint32_t f = 0; f < F; ++f) {
-            qi_vae_unpatchify(packed_latents + (size_t)f * frame_packed,
-                              h->latent_channels, grid_h, grid_w, h->patch_size, chw_frame);
             if (ctx->has_vae) {
+                qi_vae_model_denorm_unpatchify(&ctx->vae,
+                                               packed_latents + (size_t)f * frame_packed,
+                                               grid_h, grid_w, h->patch_size, chw_frame);
                 rc = qi_vae_model_decode_rgba(&ctx->vae, chw_frame, H / 8u, W / 8u,
                                               0u, 0u, out_rgba + (size_t)f * frame_rgba_bytes);
             } else {
+                qi_vae_unpatchify(packed_latents + (size_t)f * frame_packed,
+                                  h->latent_channels, grid_h, grid_w, h->patch_size, chw_frame);
                 rc = qi_vae_decode_latents_rgba(chw_frame, h->latent_channels, H / 8u, W / 8u,
                                                 h->vae_scale, h->vae_shift,
                                                 out_rgba + (size_t)f * frame_rgba_bytes);
@@ -171,12 +189,13 @@ int qi_vision_generate_rgba(qi_vision_ctx_t *ctx,
     double t_all1 = qi_now_ms();
 
     if (out_stats) {
-        out_stats->width      = W;
-        out_stats->height     = H;
-        out_stats->n_frames   = F;
-        out_stats->denoise_ms = denoise_ms;
-        out_stats->vae_ms     = t_all1 - t_vae0;
-        out_stats->total_ms   = t_all1 - t_all0;
+        out_stats->width       = W;
+        out_stats->height      = H;
+        out_stats->n_frames    = F;
+        out_stats->text_enc_ms = 0.0;
+        out_stats->denoise_ms  = denoise_ms;
+        out_stats->vae_ms      = t_all1 - t_vae0;
+        out_stats->total_ms    = t_all1 - t_all0;
     }
 
     free(own_txt);
@@ -229,5 +248,204 @@ int qi_vision_generate_to_file(qi_vision_ctx_t *ctx,
         }
     }
     free(rgba);
+    return rc;
+}
+
+int qi_vision_generate_3stage_to_file(const char *tdb3t_path,
+                                      const char *tdb3v_path,
+                                      const char *tdb3vae_path,
+                                      const char *prompt,
+                                      const qi_vision_request_t *req,
+                                      const char *output_path,
+                                      qi_vision_progress_fn progress_cb,
+                                      void *progress_ctx,
+                                      qi_vision_stats_t *out_stats) {
+    if (!tdb3v_path || !req || !output_path) return -1;
+    const uint32_t W = req->width;
+    const uint32_t H = req->height;
+    const uint32_t F = (req->n_frames > 0u) ? req->n_frames : 1u;
+    if (W < 16u || H < 16u || (W % 16u) != 0u || (H % 16u) != 0u) return -2;
+
+    uint32_t threads = req->n_threads;
+    if (threads == 0u) {
+        int ncpu = qi_bm_online_cpus();
+        int res  = qi_bm_os_reserved_cpus(ncpu);
+        threads = (ncpu > res) ? (uint32_t)(ncpu - res) : 1u;
+        if (threads > 8u) threads = 8u;
+    }
+
+    double t_all0 = qi_now_ms();
+    double text_ms = 0.0, denoise_ms = 0.0, vae_ms = 0.0;
+
+    /* ========================================================================
+     * STAGE 1: Qwen3 `.tdb3t` Text Encoder -> `prompt_emb` -> FULL EVICT/UNMAP!
+     * ======================================================================== */
+    float   *prompt_emb  = NULL;
+    uint32_t n_txt       = 0u;
+    uint32_t enc_td      = 0u;
+    int rc = 0;
+
+    if (tdb3t_path && tdb3t_path[0] != '\0') {
+        if (progress_cb && progress_cb(0u, 3u, "stage1_qwen3", progress_ctx) != 0) {
+            qi_vision_flush_buffers();
+            return -10;
+        }
+        rc = qi_qwen3_encode_oneshot(tdb3t_path, prompt ? prompt : "",
+                                     threads, req->flash_stream,
+                                     &prompt_emb, &n_txt, &enc_td, &text_ms);
+        /* Flush Qwen3 allocator pages BEFORE mapping the 2.5 GB DiT! */
+        qi_vision_flush_buffers();
+        if (rc != 0) {
+            free(prompt_emb);
+            qi_vision_flush_buffers();
+            return rc;
+        }
+    }
+
+    /* ========================================================================
+     * STAGE 2: FLUX.2 `.tdb3v` DiT Denoise -> `packed_latents` -> FULL EVICT/UNMAP!
+     * ======================================================================== */
+    qi_dit_model_t dit;
+    rc = qi_dit_open(tdb3v_path, &dit);
+    if (rc != 0) {
+        free(prompt_emb);
+        qi_vision_flush_buffers();
+        return rc;
+    }
+
+    const qi_dit_header_t hdr = dit.hdr; /* Copy small header before closing DiT! */
+    const uint32_t grid_h = (H / 8u) / hdr.patch_size;
+    const uint32_t grid_w = (W / 8u) / hdr.patch_size;
+    const uint32_t PD     = qi_dit_patch_dim(&hdr);
+    const size_t   frame_packed = (size_t)grid_h * grid_w * PD;
+
+    /* If no Qwen3 encoder (or text_dim mismatch), fall back cleanly */
+    if (!prompt_emb || enc_td != hdr.text_dim) {
+        free(prompt_emb);
+        n_txt = 16u;
+        prompt_emb = (float *)malloc((size_t)n_txt * hdr.text_dim * sizeof(float));
+        if (!prompt_emb) {
+            qi_dit_close(&dit);
+            qi_vision_flush_buffers();
+            return -3;
+        }
+        qi_dit_encode_prompt_fallback(prompt ? prompt : "", n_txt, hdr.text_dim, prompt_emb);
+    }
+
+    float *packed_latents = (float *)malloc((size_t)F * frame_packed * sizeof(float));
+    if (!packed_latents) {
+        free(prompt_emb);
+        qi_dit_close(&dit);
+        qi_vision_flush_buffers();
+        return -4;
+    }
+
+    progress_bridge_t pb = { NULL, progress_cb, progress_ctx };
+    qi_dit_gen_params_t gp;
+    memset(&gp, 0, sizeof(gp));
+    gp.width        = W;
+    gp.height       = H;
+    gp.n_frames     = F;
+    gp.steps        = req->steps;
+    gp.seed         = req->seed;
+    gp.n_threads    = threads;
+    gp.flash_stream = req->flash_stream;
+    gp.progress_cb  = progress_bridge_cb;
+    gp.progress_ctx = &pb;
+
+    rc = qi_dit_denoise(&dit, prompt_emb, n_txt, &gp, packed_latents, &denoise_ms);
+
+    /* Zero-buffer-leak: free prompt_emb AND MADV_DONTNEED+munmap DiT BEFORE Stage 3! */
+    free(prompt_emb);
+    prompt_emb = NULL;
+    qi_dit_close(&dit);
+    qi_vision_flush_buffers();
+
+    if (rc != 0) {
+        free(packed_latents);
+        qi_vision_flush_buffers();
+        return rc;
+    }
+
+    /* ========================================================================
+     * STAGE 3: AutoencoderKL `.tdb3vae` Decode -> PNG on Disk -> FULL EVICT/FLUSH!
+     * ======================================================================== */
+    double t_vae0 = qi_now_ms();
+    if (progress_cb && progress_cb(2u, 3u, "stage3_vae", progress_ctx) != 0) {
+        free(packed_latents);
+        qi_vision_flush_buffers();
+        return -10;
+    }
+
+    qi_vae_model_t vae;
+    int has_vae = 0;
+    if (tdb3vae_path && tdb3vae_path[0] != '\0') {
+        if (qi_vae_model_open(tdb3vae_path, &vae) == 0) has_vae = 1;
+    }
+
+    const size_t frame_bytes = (size_t)W * H * 4u;
+    float   *chw_frame = (float   *)malloc((size_t)hdr.latent_channels * (H / 8u) * (W / 8u) * sizeof(float));
+    uint8_t *rgba      = (uint8_t *)malloc((size_t)F * frame_bytes);
+    if (!chw_frame || !rgba) {
+        if (has_vae) qi_vae_model_close(&vae);
+        free(chw_frame);
+        free(rgba);
+        free(packed_latents);
+        qi_vision_flush_buffers();
+        return -5;
+    }
+
+    for (uint32_t f = 0; f < F; ++f) {
+        if (has_vae) {
+            qi_vae_model_denorm_unpatchify(&vae,
+                                           packed_latents + (size_t)f * frame_packed,
+                                           grid_h, grid_w, hdr.patch_size, chw_frame);
+            rc = qi_vae_model_decode_rgba(&vae, chw_frame, H / 8u, W / 8u,
+                                          0u, 0u, rgba + (size_t)f * frame_bytes);
+        } else {
+            qi_vae_unpatchify(packed_latents + (size_t)f * frame_packed,
+                              hdr.latent_channels, grid_h, grid_w, hdr.patch_size, chw_frame);
+            rc = qi_vae_decode_latents_rgba(chw_frame, hdr.latent_channels, H / 8u, W / 8u,
+                                            hdr.vae_scale, hdr.vae_shift,
+                                            rgba + (size_t)f * frame_bytes);
+        }
+        if (rc != 0) break;
+    }
+
+    /* Immediately free latents & unmap VAE before writing PNG */
+    if (has_vae) qi_vae_model_close(&vae);
+    free(chw_frame);
+    free(packed_latents);
+
+    if (rc == 0) {
+        if (F == 1u) {
+            rc = ends_with_ci(output_path, ".ppm")
+                 ? qi_write_ppm(output_path, rgba, W, H)
+                 : qi_write_png(output_path, rgba, W, H);
+        } else {
+            char fpath[512];
+            for (uint32_t f = 0; f < F; ++f) {
+                snprintf(fpath, sizeof(fpath), "%s_%03u.png", output_path, f);
+                rc = qi_write_png(fpath, rgba + (size_t)f * frame_bytes, W, H);
+                if (rc != 0) break;
+            }
+        }
+    }
+
+    free(rgba);
+    /* Final guaranteed buffer flush: 0 threads, 0 mmaps, 0 retained heap pages! */
+    qi_vision_flush_buffers();
+
+    double t_all1 = qi_now_ms();
+    vae_ms = t_all1 - t_vae0;
+    if (out_stats) {
+        out_stats->width       = W;
+        out_stats->height      = H;
+        out_stats->n_frames    = F;
+        out_stats->text_enc_ms = text_ms;
+        out_stats->denoise_ms  = denoise_ms;
+        out_stats->vae_ms      = vae_ms;
+        out_stats->total_ms    = t_all1 - t_all0;
+    }
     return rc;
 }
