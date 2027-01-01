@@ -497,15 +497,18 @@ class MainActivity : AppCompatActivity(), QiEngine.Listener, QiModelManager.List
         btnVisionDelete.setOnClickListener {
             val ditPath = QiPrefs.getVisionDitPath(this)
             val vaePath = QiPrefs.getVisionVaePath(this)
+            val qwenPath = QiPrefs.getVisionQwen3Path(this)
             QiVisionModule.disable()
             QiPrefs.setVisionEnabled(this, false)
             QiPrefs.setVisionDitPath(this, null)
             QiPrefs.setVisionVaePath(this, null)
+            QiPrefs.setVisionQwen3Path(this, null)
             if (!ditPath.isNullOrBlank()) File(ditPath).delete()
             if (!vaePath.isNullOrBlank()) File(vaePath).delete()
+            if (!qwenPath.isNullOrBlank()) File(qwenPath).delete()
             switchVisionEnabled.isChecked = false
             refreshVisionUi()
-            Toast.makeText(this, "Arquivos Base-3 Vision removidos (0 B RAM).", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "Arquivos Base-3 Vision removidos e buffers limpos (0 B RAM).", Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -513,6 +516,7 @@ class MainActivity : AppCompatActivity(), QiEngine.Listener, QiModelManager.List
         val enabled = QiPrefs.isVisionEnabled(this)
         val ditPath = QiPrefs.getVisionDitPath(this)?.takeIf { File(it).exists() }
         val vaePath = QiPrefs.getVisionVaePath(this)?.takeIf { File(it).exists() }
+        val qwenPath = QiPrefs.getVisionQwen3Path(this)?.takeIf { File(it).exists() }
         if (!enabled) {
             tvVisionStatus.text = if (ditPath != null) {
                 val sz = Formatter.formatShortFileSize(this, File(ditPath).length())
@@ -527,8 +531,9 @@ class MainActivity : AppCompatActivity(), QiEngine.Listener, QiModelManager.List
         } else {
             QiVisionModule.ensureEnabledFromPrefs(this)
             val sz = Formatter.formatShortFileSize(this, File(ditPath).length())
+            val qTag = if (qwenPath != null) " + Qwen3(.tdb3t)" else ""
             val vaeTag = if (vaePath != null) " + VAE(.tdb3vae)" else ""
-            tvVisionStatus.text = "✅ Ativo: ${File(ditPath).name} ($sz)$vaeTag · ${QiVisionModule.backendInfo()}"
+            tvVisionStatus.text = "✅ Ativo: ${File(ditPath).name} ($sz)$qTag$vaeTag · ${QiVisionModule.backendInfo()}"
         }
     }
 
@@ -545,6 +550,14 @@ class MainActivity : AppCompatActivity(), QiEngine.Listener, QiModelManager.List
                 } ?: throw IllegalStateException("Não foi possível ler o arquivo.")
 
                 when {
+                    lower.endsWith(".tdb3t") -> {
+                        QiPrefs.setVisionQwen3Path(this, localFile.absolutePath)
+                        runOnUiThread {
+                            QiVisionModule.ensureEnabledFromPrefs(this)
+                            refreshVisionUi()
+                            Toast.makeText(this, "🧠 Encoder Qwen3 Base-3 ($name) vinculado!", Toast.LENGTH_LONG).show()
+                        }
+                    }
                     lower.endsWith(".tdb3vae") -> {
                         QiPrefs.setVisionVaePath(this, localFile.absolutePath)
                         runOnUiThread {

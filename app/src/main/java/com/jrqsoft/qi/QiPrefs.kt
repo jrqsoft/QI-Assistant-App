@@ -18,6 +18,7 @@ object QiPrefs {
     private const val KEY_VISION_ENABLED = "vision_base3_enabled"
     private const val KEY_VISION_DIT_PATH = "vision_base3_dit_path"
     private const val KEY_VISION_VAE_PATH = "vision_base3_vae_path"
+    private const val KEY_VISION_QWEN3_PATH = "vision_base3_qwen3_path"
 
     /** 0 = Auto (1/8 RAM, anti-LMK); -1 = Livre (OS mmap sem eviction); >0 = teto manual em MiB */
     const val RAM_CEILING_AUTO = 0
@@ -131,5 +132,12 @@ object QiPrefs {
 
     fun setVisionVaePath(context: Context, path: String?) {
         prefs(context).edit().putString(KEY_VISION_VAE_PATH, path).apply()
+    }
+
+    fun getVisionQwen3Path(context: Context): String? =
+        prefs(context).getString(KEY_VISION_QWEN3_PATH, null)
+
+    fun setVisionQwen3Path(context: Context, path: String?) {
+        prefs(context).edit().putString(KEY_VISION_QWEN3_PATH, path).apply()
     }
 }

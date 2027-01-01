@@ -362,6 +362,70 @@ static int stream_fp32_tensor_ptr(FILE *in, FILE *out, const st_index_t *idx,
     return rc;
 }
 
+static inline uint16_t conv_f32_to_f16(float f) {
+    uint32_t x;
+    memcpy(&x, &f, sizeof(x));
+    uint32_t sign = (x >> 16) & 0x8000u;
+    int32_t  exp  = (int32_t)((x >> 23) & 0xFFu) - 127 + 15;
+    uint32_t mant = x & 0x007FFFFFu;
+    if (exp <= 0) {
+        if (exp < -10) return (uint16_t)sign;
+        mant = (mant | 0x00800000u) >> (1 - exp);
+        return (uint16_t)(sign | ((mant + 0x00001000u) >> 13));
+    }
+    if (exp >= 31) return (uint16_t)(sign | 0x7C00u);
+    return (uint16_t)(sign | ((uint32_t)exp << 10) | ((mant + 0x00001000u) >> 13));
+}
+
+static int stream_fp16_tensor_ptr(FILE *in, FILE *out, const st_index_t *idx,
+                                  const st_tensor_t *t, size_t expected_elems,
+                                  float default_val, size_t *cur_off,
+                                  qi_conv_report_t *rep) {
+    *cur_off = align_up_sz(*cur_off, 64u);
+    if (pad_out_to(out, *cur_off) != 0) return -1;
+
+    const size_t chunk_cap = 65536u;
+    float    *fbuf = (float *)malloc(chunk_cap * sizeof(float));
+    uint16_t *hbuf = (uint16_t *)malloc(chunk_cap * sizeof(uint16_t));
+    if (!fbuf || !hbuf) { free(fbuf); free(hbuf); return -2; }
+
+    size_t src_total = 0u;
+    if (t) {
+        src_total = 1u;
+        for (uint32_t d = 0; d < t->ndim; ++d) src_total *= (size_t)t->shape[d];
+    }
+
+    int rc = 0;
+    size_t done = 0u;
+    while (done < expected_elems) {
+        size_t n = expected_elems - done;
+        if (n > chunk_cap) n = chunk_cap;
+
+        size_t read_n = 0u;
+        if (t && done < src_total) {
+            read_n = src_total - done;
+            if (read_n > n) read_n = n;
+            if (read_tensor_slice_f32(in, idx, t, done, read_n, fbuf) != 0) {
+                rc = -3; break;
+            }
+        }
+        for (size_t i = read_n; i < n; ++i) fbuf[i] = default_val;
+        for (size_t i = 0; i < n; ++i) hbuf[i] = conv_f32_to_f16(fbuf[i]);
+
+        if (fwrite(hbuf, sizeof(uint16_t), n, out) != n) { rc = -4; break; }
+        done += n;
+    }
+
+    free(fbuf);
+    free(hbuf);
+    if (rc == 0) {
+        if (t) rep->tensors_converted++;
+        rep->fp32_tensors++;
+        *cur_off += expected_elems * sizeof(uint16_t);
+    }
+    return rc;
+}
+
 /*
  * Stream a 2D slice `t[row_off : row_off+rows, col_off : col_off+cols]` directly
  * into Balanced Base-3 bitplanes (`B3-27` or `B3-9`) with < 1 MiB scratch RAM!
@@ -426,6 +490,67 @@ static int stream_b3_slice(FILE *in, FILE *out, const st_index_t *idx,
     }
     rep->b3_matrices++;
     *cur_off += (size_t)rows * row_bytes;
+    return 0;
+}
+
+/* Stream 3 separate [D x D] tensors (Q, K, V) into one contiguous Base-3 [3*D x D] matrix */
+static int stream_b3_concat3(FILE *in, FILE *out, const st_index_t *idx,
+                             const st_tensor_t *tq, const st_tensor_t *tk, const st_tensor_t *tv,
+                             uint32_t D, qi_b3_fmt_t fmt,
+                             size_t *cur_off, qi_conv_report_t *rep, double *cos_sum) {
+    *cur_off = align_up_sz(*cur_off, 64u);
+    if (pad_out_to(out, *cur_off) != 0) return -1;
+
+    const st_tensor_t *ts[3] = { tq, tk, tv };
+    size_t row_bytes = qi_b3_mat_bytes(1u, D, fmt);
+    float *row_f = (float *)calloc(D, sizeof(float));
+    float *row_d = (float *)calloc(D, sizeof(float));
+    void  *row_q = malloc(row_bytes);
+    if (!row_f || !row_d || !row_q) {
+        free(row_f); free(row_d); free(row_q);
+        return -2;
+    }
+
+    double dot = 0.0, n_src = 0.0, n_dq = 0.0;
+    int rc = 0;
+    for (int k = 0; k < 3 && rc == 0; ++k) {
+        const st_tensor_t *t = ts[k];
+        for (uint32_t r = 0; r < D; ++r) {
+            memset(row_f, 0, (size_t)D * sizeof(float));
+            if (t && t->ndim == 2u && r < (uint32_t)t->shape[0]) {
+                size_t src_cols = (size_t)t->shape[1];
+                size_t copy_c = (src_cols < D) ? src_cols : D;
+                if (read_tensor_slice_f32(in, idx, t, (size_t)r * src_cols, copy_c, row_f) != 0) {
+                    rc = -3; break;
+                }
+            }
+            if (fmt == QI_B3_FMT_B3_9) {
+                qi_b3_quantize_row_9(row_f, D, (qi_b3_block9_t *)row_q);
+                qi_b3_dequantize_row_9((const qi_b3_block9_t *)row_q, D, row_d);
+            } else {
+                qi_b3_quantize_row_27(row_f, D, (qi_b3_block27_t *)row_q);
+                qi_b3_dequantize_row_27((const qi_b3_block27_t *)row_q, D, row_d);
+            }
+            for (uint32_t c = 0; c < D; ++c) {
+                dot   += (double)row_f[c] * (double)row_d[c];
+                n_src += (double)row_f[c] * (double)row_f[c];
+                n_dq  += (double)row_d[c] * (double)row_d[c];
+            }
+            if (fwrite(row_q, 1, row_bytes, out) != row_bytes) { rc = -4; break; }
+        }
+        if (rc == 0 && t) rep->tensors_converted++;
+    }
+
+    free(row_f); free(row_d); free(row_q);
+    if (rc != 0) return rc;
+
+    if (n_src > 1e-18 && n_dq > 1e-18) {
+        double cos_sim = dot / sqrt(n_src * n_dq);
+        *cos_sum += cos_sim;
+        if (cos_sim < rep->min_b3_cosine) rep->min_b3_cosine = cos_sim;
+    }
+    rep->b3_matrices++;
+    *cur_off += (size_t)(3u * D) * row_bytes;
     return 0;
 }
 
@@ -507,9 +632,10 @@ int qi_safetensors_to_tdb3v(const char *safetensors_path,
     uint32_t HD = (D >= 128u && (D % 128u) == 0u) ? 128u : 32u;
     const st_tensor_t *t_qn = st_find_alias(&idx, "double_blocks.0.img_q_norm.weight",
                                             "double_blocks.0.img_attn.norm.query_norm.scale",
-                                            "single_blocks.0.q_norm.weight");
-    if (!t_qn) t_qn = st_find_alias(&idx, "single_blocks.0.norm.query_norm.scale",
-                                    "single_transformer_blocks.0.attn.norm_q.weight", NULL);
+                                            "transformer_blocks.0.attn.norm_q.weight");
+    if (!t_qn) t_qn = st_find_alias(&idx, "single_blocks.0.q_norm.weight",
+                                    "single_blocks.0.norm.query_norm.scale",
+                                    "single_transformer_blocks.0.attn.norm_q.weight");
     if (t_qn && t_qn->ndim == 1u && t_qn->shape[0] > 0u) HD = (uint32_t)t_qn->shape[0];
 
     if ((D % 64u) != 0u || (M % 64u) != 0u || (D % HD) != 0u || (PD % 4u) != 0u) {
@@ -537,10 +663,11 @@ int qi_safetensors_to_tdb3v(const char *safetensors_path,
     h.default_steps   = (n_double > 0u) ? 4u : 8u;
     h.rope_theta      = 2000.0f;
     h.rms_eps         = 1e-6f;
-    h.vae_scale       = 0.3611f;
-    h.vae_shift       = 0.1159f;
+    h.vae_scale       = (h.latent_channels == 32u) ? 0.0f : 0.3611f;
+    h.vae_shift       = (h.latent_channels == 32u) ? 0.0f : 0.1159f;
     h.flow_shift      = (n_double > 0u) ? 0.0f : 3.0f;
-    h.flags           = QI_TDB3V_FLAG_VIDEO_CAPABLE;
+    h.flags           = QI_TDB3V_FLAG_VIDEO_CAPABLE |
+                        ((n_double > 0u) ? QI_TDB3V_FLAG_PARALLEL_SINGLE : 0u);
     h.data_offset     = QI_TDB3V_PAGE_ALIGN;
 
     FILE *out = fopen(tdb3v_path, "wb");
@@ -565,11 +692,9 @@ int qi_safetensors_to_tdb3v(const char *safetensors_path,
 
     if (progress_cb) progress_cb(0, "global_heads", user_ctx);
 
+    /* 1. Small FP32 global heads */
     if (stream_fp32_tensor_ptr(in, out, &idx, t_img_in, (size_t)D * PD, 0.0f, &cur_off, &rep) != 0 ||
         stream_fp32_tensor_ptr(in, out, &idx, st_find_alias(&idx, "img_in.bias", "x_embedder.bias", NULL),
-                               D, 0.0f, &cur_off, &rep) != 0 ||
-        stream_fp32_tensor_ptr(in, out, &idx, t_txt_in, (size_t)D * TD, 0.0f, &cur_off, &rep) != 0 ||
-        stream_fp32_tensor_ptr(in, out, &idx, st_find_alias(&idx, "txt_in.bias", "context_embedder.bias", NULL),
                                D, 0.0f, &cur_off, &rep) != 0 ||
         stream_fp32_tensor_ptr(in, out, &idx, st_find_alias(&idx, "time_in.w1", "time_in.in_layer.weight",
                                "time_guidance_embed.timestep_embedder.linear_1.weight"),
@@ -583,9 +708,6 @@ int qi_safetensors_to_tdb3v(const char *safetensors_path,
         stream_fp32_tensor_ptr(in, out, &idx, st_find_alias(&idx, "time_in.b2", "time_in.out_layer.bias",
                                "time_guidance_embed.timestep_embedder.linear_2.bias"),
                                D, 0.0f, &cur_off, &rep) != 0 ||
-        stream_fp32_tensor_ptr(in, out, &idx, st_find_alias(&idx, "final_mod.weight", "final_layer.adaLN_modulation.1.weight",
-                               "norm_out.linear.weight"),
-                               2u * D, 0.0f, &cur_off, &rep) != 0 ||
         stream_fp32_tensor_ptr(in, out, &idx, st_find_alias(&idx, "final_proj.weight", "final_layer.linear.weight",
                                "proj_out.weight"),
                                (size_t)PD * D, 0.0f, &cur_off, &rep) != 0 ||
@@ -595,18 +717,38 @@ int qi_safetensors_to_tdb3v(const char *safetensors_path,
         goto fail;
     }
 
+    /* 2. Page-aligned FP16 txt_in + FLUX.2 shared global modulation matrices */
+    cur_off = align_up_sz(cur_off, QI_TDB3V_PAGE_ALIGN);
+    if (stream_fp16_tensor_ptr(in, out, &idx, t_txt_in, (size_t)D * TD, 0.0f, &cur_off, &rep) != 0 ||
+        stream_fp32_tensor_ptr(in, out, &idx, st_find_alias(&idx, "txt_in.bias", "context_embedder.bias", NULL),
+                               D, 0.0f, &cur_off, &rep) != 0 ||
+        stream_fp16_tensor_ptr(in, out, &idx, st_find_alias(&idx,
+                               "double_stream_modulation_img.linear.weight",
+                               "double_stream_modulation_img.lin.weight",
+                               "double_mod_img.weight"),
+                               (size_t)(6u * D) * D, 0.0f, &cur_off, &rep) != 0 ||
+        stream_fp16_tensor_ptr(in, out, &idx, st_find_alias(&idx,
+                               "double_stream_modulation_txt.linear.weight",
+                               "double_stream_modulation_txt.lin.weight",
+                               "double_mod_txt.weight"),
+                               (size_t)(6u * D) * D, 0.0f, &cur_off, &rep) != 0 ||
+        stream_fp16_tensor_ptr(in, out, &idx, st_find_alias(&idx,
+                               "single_stream_modulation.linear.weight",
+                               "single_stream_modulation.lin.weight",
+                               "single_mod.weight"),
+                               (size_t)(3u * D) * D, 0.0f, &cur_off, &rep) != 0 ||
+        stream_fp16_tensor_ptr(in, out, &idx, st_find_alias(&idx,
+                               "norm_out.linear.weight",
+                               "final_layer.adaLN_modulation.1.weight",
+                               "final_mod.weight"),
+                               (size_t)(2u * D) * D, 0.0f, &cur_off, &rep) != 0) {
+        goto fail;
+    }
+
     char a1[192], a2[192], a3[192];
     for (uint32_t i = 0; i < n_double; ++i) {
         cur_off = align_up_sz(cur_off, QI_TDB3V_PAGE_ALIGN);
         if (progress_cb) progress_cb((int)((i + 1u) * 100u / total_blocks), "double_block", user_ctx);
-
-        snprintf(a1, sizeof(a1), "double_blocks.%u.img_mod.weight", i);
-        snprintf(a2, sizeof(a2), "double_blocks.%u.img_mod.lin.weight", i);
-        if (stream_fp32_tensor_ptr(in, out, &idx, st_find_alias(&idx, a1, a2, NULL), 6u * D, 0.0f, &cur_off, &rep) != 0) goto fail;
-
-        snprintf(a1, sizeof(a1), "double_blocks.%u.txt_mod.weight", i);
-        snprintf(a2, sizeof(a2), "double_blocks.%u.txt_mod.lin.weight", i);
-        if (stream_fp32_tensor_ptr(in, out, &idx, st_find_alias(&idx, a1, a2, NULL), 6u * D, 0.0f, &cur_off, &rep) != 0) goto fail;
 
         snprintf(a1, sizeof(a1), "double_blocks.%u.img_q_norm.weight", i);
         snprintf(a2, sizeof(a2), "double_blocks.%u.img_attn.norm.query_norm.scale", i);
@@ -628,10 +770,19 @@ int qi_safetensors_to_tdb3v(const char *safetensors_path,
         snprintf(a3, sizeof(a3), "transformer_blocks.%u.attn.norm_added_k.weight", i);
         if (stream_fp32_tensor_ptr(in, out, &idx, st_find_alias(&idx, a1, a2, a3), HD, 1.0f, &cur_off, &rep) != 0) goto fail;
 
-        /* Image stream Base-3 projections (supports fused img_mlp.0 [2M, D]!) */
+        /* Image stream QKV: fused (BFL/canonical) OR separate to_q/to_k/to_v (Diffusers FLUX.2!) */
         snprintf(a1, sizeof(a1), "double_blocks.%u.img_qkv.weight", i);
         snprintf(a2, sizeof(a2), "double_blocks.%u.img_attn.qkv.weight", i);
-        if (stream_b3_slice(in, out, &idx, st_find_alias(&idx, a1, a2, NULL), 0, 0, 3u * D, D, target_fmt, &cur_off, &rep, &cos_sum) != 0) goto fail;
+        const st_tensor_t *img_qkv_fused = st_find_alias(&idx, a1, a2, NULL);
+        if (img_qkv_fused) {
+            if (stream_b3_slice(in, out, &idx, img_qkv_fused, 0, 0, 3u * D, D, target_fmt, &cur_off, &rep, &cos_sum) != 0) goto fail;
+        } else {
+            snprintf(a1, sizeof(a1), "transformer_blocks.%u.attn.to_q.weight", i);
+            snprintf(a2, sizeof(a2), "transformer_blocks.%u.attn.to_k.weight", i);
+            snprintf(a3, sizeof(a3), "transformer_blocks.%u.attn.to_v.weight", i);
+            if (stream_b3_concat3(in, out, &idx, st_find(&idx, a1), st_find(&idx, a2), st_find(&idx, a3),
+                                  D, target_fmt, &cur_off, &rep, &cos_sum) != 0) goto fail;
+        }
 
         snprintf(a1, sizeof(a1), "double_blocks.%u.img_proj.weight", i);
         snprintf(a2, sizeof(a2), "double_blocks.%u.img_attn.proj.weight", i);
@@ -656,10 +807,19 @@ int qi_safetensors_to_tdb3v(const char *safetensors_path,
         snprintf(a3, sizeof(a3), "transformer_blocks.%u.ff.linear_out.weight", i);
         if (stream_b3_slice(in, out, &idx, st_find_alias(&idx, a1, a2, a3), 0, 0, D, M, target_fmt, &cur_off, &rep, &cos_sum) != 0) goto fail;
 
-        /* Text stream Base-3 projections (supports fused txt_mlp.0 [2M, D]!) */
+        /* Text stream QKV: fused (BFL/canonical) OR separate add_q/k/v_proj (Diffusers FLUX.2!) */
         snprintf(a1, sizeof(a1), "double_blocks.%u.txt_qkv.weight", i);
         snprintf(a2, sizeof(a2), "double_blocks.%u.txt_attn.qkv.weight", i);
-        if (stream_b3_slice(in, out, &idx, st_find_alias(&idx, a1, a2, NULL), 0, 0, 3u * D, D, target_fmt, &cur_off, &rep, &cos_sum) != 0) goto fail;
+        const st_tensor_t *txt_qkv_fused = st_find_alias(&idx, a1, a2, NULL);
+        if (txt_qkv_fused) {
+            if (stream_b3_slice(in, out, &idx, txt_qkv_fused, 0, 0, 3u * D, D, target_fmt, &cur_off, &rep, &cos_sum) != 0) goto fail;
+        } else {
+            snprintf(a1, sizeof(a1), "transformer_blocks.%u.attn.add_q_proj.weight", i);
+            snprintf(a2, sizeof(a2), "transformer_blocks.%u.attn.add_k_proj.weight", i);
+            snprintf(a3, sizeof(a3), "transformer_blocks.%u.attn.add_v_proj.weight", i);
+            if (stream_b3_concat3(in, out, &idx, st_find(&idx, a1), st_find(&idx, a2), st_find(&idx, a3),
+                                  D, target_fmt, &cur_off, &rep, &cos_sum) != 0) goto fail;
+        }
 
         snprintf(a1, sizeof(a1), "double_blocks.%u.txt_proj.weight", i);
         snprintf(a2, sizeof(a2), "double_blocks.%u.txt_attn.proj.weight", i);
@@ -688,10 +848,6 @@ int qi_safetensors_to_tdb3v(const char *safetensors_path,
     for (uint32_t i = 0; i < n_single; ++i) {
         cur_off = align_up_sz(cur_off, QI_TDB3V_PAGE_ALIGN);
         if (progress_cb) progress_cb((int)((n_double + i + 1u) * 100u / total_blocks), "single_block", user_ctx);
-
-        snprintf(a1, sizeof(a1), "single_blocks.%u.mod.weight", i);
-        snprintf(a2, sizeof(a2), "single_blocks.%u.modulation.lin.weight", i);
-        if (stream_fp32_tensor_ptr(in, out, &idx, st_find_alias(&idx, a1, a2, NULL), 6u * D, 0.0f, &cur_off, &rep) != 0) goto fail;
 
         snprintf(a1, sizeof(a1), "single_blocks.%u.q_norm.weight", i);
         snprintf(a2, sizeof(a2), "single_blocks.%u.norm.query_norm.scale", i);

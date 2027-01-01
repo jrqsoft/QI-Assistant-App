@@ -38,6 +38,7 @@ typedef struct {
     uint32_t width;
     uint32_t height;
     uint32_t n_frames;
+    double   text_enc_ms;
     double   denoise_ms;
     double   vae_ms;
     double   total_ms;
@@ -49,6 +50,12 @@ qi_vision_ctx_t *qi_vision_open(const char *tdb3v_path);
 qi_vision_ctx_t *qi_vision_open_with_vae(const char *tdb3v_path, const char *tdb3vae_path);
 void             qi_vision_close(qi_vision_ctx_t *ctx);
 
+/*
+ * Immediately flush all Vision worker thread pools and return freed heap pages
+ * to the OS (malloc_trim(0) on glibc / mallopt(M_PURGE, 0) on Android Bionic).
+ */
+void qi_vision_flush_buffers(void);
+
 /* Query active SIMD backend & model metadata string */
 const char *qi_vision_backend_info(void);
 int         qi_vision_describe_model(const qi_vision_ctx_t *ctx, char *buf, size_t cap);
@@ -59,7 +66,7 @@ void qi_vision_cancel(qi_vision_ctx_t *ctx);
 /*
  * Generate an image (`n_frames == 1`) or video frame sequence (`n_frames > 1`)
  * into caller-provided `out_rgba` buffer of size `n_frames * width * height * 4`.
- * Optional `external_txt_emb` lets callers pass real Qwen3 .tdb3 hidden states!
+ * Optional `external_txt_emb` lets callers pass real Qwen3 .tdb3t hidden states!
  */
 int qi_vision_generate_rgba(qi_vision_ctx_t *ctx,
                             const char *prompt,
@@ -79,6 +86,24 @@ int qi_vision_generate_to_file(qi_vision_ctx_t *ctx,
                                qi_vision_progress_fn progress_cb,
                                void *progress_ctx,
                                qi_vision_stats_t *out_stats);
+
+/*
+ * Strict Zero-Buffer-Leak 3-Stage Sequential Flash-as-RAM Pipeline:
+ *   Stage 1: mmap Qwen3 `.tdb3t` (optional) -> encode prompt -> MADV_DONTNEED + munmap + flush!
+ *   Stage 2: mmap FLUX.2 `.tdb3v` -> 4-step Euler denoise -> free(prompt_emb) + munmap + flush!
+ *   Stage 3: mmap AutoencoderKL `.tdb3vae` (optional) -> BN denorm + tiled decode -> PNG
+ *            -> free(latents/rgba) + munmap + qi_vision_flush_buffers()!
+ * Guarantees ZERO models stay resident in RAM after the PNG is written to disk.
+ */
+int qi_vision_generate_3stage_to_file(const char *tdb3t_path,
+                                      const char *tdb3v_path,
+                                      const char *tdb3vae_path,
+                                      const char *prompt,
+                                      const qi_vision_request_t *req,
+                                      const char *output_path,
+                                      qi_vision_progress_fn progress_cb,
+                                      void *progress_ctx,
+                                      qi_vision_stats_t *out_stats);
 
 #ifdef __cplusplus
 }

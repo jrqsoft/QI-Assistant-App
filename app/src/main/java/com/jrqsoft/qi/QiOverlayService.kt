@@ -786,15 +786,18 @@ class QiOverlayService : Service(), QiEngine.Listener {
 
     private fun runVisionGeneration(prompt: String, intent: Int, currentSeq: Long) {
         val isVideo = (intent == QiVisionModule.INTENT_VIDEO)
-        val cleanPrompt = QiVisionModule.extractCleanPrompt(prompt).ifBlank { prompt }
+        val cleanPrompt = QiVisionModule.extractCleanPrompt(prompt)
+            .trim()
+            .trim('"', '\'', '“', '”')
+            .ifBlank { prompt.trim().trim('"', '\'', '“', '”') }
         val steps = 4
         val imgW = if (isVideo) 128 else 256
         val imgH = if (isVideo) 128 else 256
         val frames = if (isVideo) 4 else 1
 
-        /* Expand chat panel height slightly so inline image + Download button fit cleanly */
+        /* Expand chat panel height so both the inline image AND Save button fit without scrolling */
         if (!isExpanded) {
-            scrollChat?.layoutParams = scrollChat?.layoutParams?.apply { this.height = dp(260) }
+            scrollChat?.layoutParams = scrollChat?.layoutParams?.apply { this.height = dp(290) }
             refreshPanelLayout()
         }
 
@@ -829,7 +832,11 @@ class QiOverlayService : Service(), QiEngine.Listener {
                         if (currentSeq != askSeq) return true
                         mainHandler.post {
                             if (currentSeq != askSeq) return@post
-                            val msg = "🎨 Base-3 Vision · Passo $step/$totalSteps"
+                            val msg = when {
+                                stage.startsWith("stage1") -> "🧠 Stage 1/3 · Qwen3 Prompt..."
+                                stage.startsWith("stage3") -> "🖼️ Stage 3/3 · VAE + Limpando RAM..."
+                                else -> "🎨 Stage 2/3 · FLUX.2 Passo $step/$totalSteps"
+                            }
                             tvPanelLatency?.text = msg
                             placeholder.badge?.text = msg
                         }
@@ -855,7 +862,7 @@ class QiOverlayService : Service(), QiEngine.Listener {
                 val previewFile = if (isVideo) File("${targetPath}_000.png") else File(targetPath)
                 val bmp = if (previewFile.exists()) BitmapFactory.decodeFile(previewFile.absolutePath) else null
                 val totalMs = result.totalMs.toLong().coerceAtLeast(1L)
-                val badgeDone = "🎨 BASE-3 VISION · ${imgW}×${imgH} · ${totalMs} ms"
+                val badgeDone = "🎨 BASE-3 VISION · ${imgW}×${imgH} · ${totalMs} ms · 🧹 RAM limpa"
 
                 tvPanelLatency?.text = badgeDone
                 placeholder.badge?.text = badgeDone
@@ -872,8 +879,8 @@ class QiOverlayService : Service(), QiEngine.Listener {
                         setImageBitmap(bmp)
                         adjustViewBounds = true
                         scaleType = ImageView.ScaleType.FIT_CENTER
-                        layoutParams = LinearLayout.LayoutParams(dp(230), dp(230)).apply {
-                            topMargin = dp(8)
+                        layoutParams = LinearLayout.LayoutParams(dp(196), dp(196)).apply {
+                            topMargin = dp(6)
                         }
                     }
                     wrapper.addView(iv)
@@ -886,9 +893,9 @@ class QiOverlayService : Service(), QiEngine.Listener {
                         setBackgroundResource(R.drawable.bg_btn_emerald)
                         layoutParams = LinearLayout.LayoutParams(
                             LinearLayout.LayoutParams.MATCH_PARENT,
-                            dp(36)
+                            dp(34)
                         ).apply {
-                            topMargin = dp(8)
+                            topMargin = dp(6)
                         }
                         setOnClickListener {
                             val saved = QiVisionModule.saveImageToGallery(

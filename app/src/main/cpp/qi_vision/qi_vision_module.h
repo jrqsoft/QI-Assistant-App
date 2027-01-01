@@ -55,6 +55,17 @@ int qi_vision_run_oneshot(const char *tdb3v_path,
                           void *progress_ctx,
                           qi_vision_stats_t *out_stats);
 
+/* Zero-buffer-leak 3-stage sequential Flash-as-RAM generation (.tdb3t -> .tdb3v -> .tdb3vae) */
+int qi_vision_run_oneshot_3stage(const char *tdb3t_path,
+                                 const char *tdb3v_path,
+                                 const char *tdb3vae_path,
+                                 const char *prompt,
+                                 const qi_vision_request_t *req,
+                                 const char *output_path,
+                                 qi_vision_progress_fn progress_cb,
+                                 void *progress_ctx,
+                                 qi_vision_stats_t *out_stats);
+
 /* Dynamic optional module handle (loaded on demand via dlopen("libqi_b3_vision.so")) */
 typedef struct {
     void *dl_handle;
@@ -70,6 +81,10 @@ typedef struct {
     int              (*run_oneshot)(const char *, const char *, const char *,
                                     const qi_vision_request_t *, const char *,
                                     qi_vision_progress_fn, void *, qi_vision_stats_t *);
+    int              (*run_oneshot_3stage)(const char *, const char *, const char *, const char *,
+                                           const qi_vision_request_t *, const char *,
+                                           qi_vision_progress_fn, void *, qi_vision_stats_t *);
+    void             (*flush_buffers)(void);
 } qi_vision_dynmod_t;
 
 /* Dynamically load/unload `libqi_b3_vision.so` only if the user opted into Vision */

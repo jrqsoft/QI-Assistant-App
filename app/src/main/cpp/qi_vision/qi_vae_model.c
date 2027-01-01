@@ -255,7 +255,10 @@ int qi_vae_model_open(const char *path, qi_vae_model_t *v) {
 
 void qi_vae_model_close(qi_vae_model_t *v) {
     if (!v) return;
-    if (v->mmap_base && v->mmap_size > 0u) munmap(v->mmap_base, v->mmap_size);
+    if (v->mmap_base && v->mmap_size > 0u) {
+        madvise(v->mmap_base, v->mmap_size, MADV_DONTNEED);
+        munmap(v->mmap_base, v->mmap_size);
+    }
     if (v->fd >= 0) close(v->fd);
     memset(v, 0, sizeof(*v));
     v->fd = -1;
@@ -366,12 +369,16 @@ static int decode_single_tile_rgb(const qi_vae_model_t *v,
     const float eps  = h->norm_eps;
     const size_t lhw = (size_t)th * tw;
 
-    /* 1. Unscale latent & optional 1x1 post_quant_conv */
+    /* 1. Unscale latent (scalar for Z-Image/FLUX.1; skip when FLUX.2 BN already denormalized) */
     float *z = (float *)malloc((size_t)L * lhw * sizeof(float));
     if (!z) return -1;
-    float inv_s = (fabsf(h->scaling_factor) > 1e-6f) ? (1.0f / h->scaling_factor) : 1.0f;
-    for (size_t i = 0; i < (size_t)L * lhw; ++i) {
-        z[i] = tile_z[i] * inv_s + h->shift_factor;
+    if (h->has_bn) {
+        memcpy(z, tile_z, (size_t)L * lhw * sizeof(float));
+    } else {
+        float inv_s = (fabsf(h->scaling_factor) > 1e-6f) ? (1.0f / h->scaling_factor) : 1.0f;
+        for (size_t i = 0; i < (size_t)L * lhw; ++i) {
+            z[i] = tile_z[i] * inv_s + h->shift_factor;
+        }
     }
     if (h->has_post_quant && v->post_q_w) {
         float *z2 = (float *)malloc((size_t)L * lhw * sizeof(float));
@@ -449,6 +456,48 @@ static inline uint8_t rgb_to_u8(float v) {
     if (m <= 0.0f) return 0u;
     if (m >= 255.0f) return 255u;
     return (uint8_t)lrintf(m);
+}
+
+void qi_vae_model_denorm_unpatchify(const qi_vae_model_t *v,
+                                    const float *packed_latents,
+                                    uint32_t grid_h, uint32_t grid_w,
+                                    uint32_t patch_size,
+                                    float *chw_out) {
+    if (!v || !packed_latents || !chw_out) return;
+    const uint32_t C = v->hdr.latent_channels;
+    const uint32_t p2 = patch_size * patch_size;
+    const uint32_t pd = C * p2;
+
+    if (!v->hdr.has_bn || pd > QI_VAE_MAX_BN_CH) {
+        qi_vae_unpatchify(packed_latents, C, grid_h, grid_w, patch_size, chw_out);
+        return;
+    }
+
+    const uint32_t lat_h = grid_h * patch_size;
+    const uint32_t lat_w = grid_w * patch_size;
+    const float bn_eps = (v->hdr.bn_eps > 0.0f) ? v->hdr.bn_eps : 1e-4f;
+
+    float std_lut[QI_VAE_MAX_BN_CH];
+    for (uint32_t k = 0; k < pd; ++k) {
+        std_lut[k] = sqrtf(v->hdr.bn_var[k] + bn_eps);
+    }
+
+    for (uint32_t gy = 0; gy < grid_h; ++gy) {
+        for (uint32_t gx = 0; gx < grid_w; ++gx) {
+            const float *tok = packed_latents + ((size_t)gy * grid_w + gx) * pd;
+            for (uint32_t c = 0; c < C; ++c) {
+                for (uint32_t py = 0; py < patch_size; ++py) {
+                    for (uint32_t px = 0; px < patch_size; ++px) {
+                        uint32_t k  = c * p2 + py * patch_size + px;
+                        uint32_t ly = gy * patch_size + py;
+                        uint32_t lx = gx * patch_size + px;
+                        chw_out[((size_t)c * lat_h + ly) * lat_w + lx] =
+                            tok[k] * std_lut[k] + v->hdr.bn_mean[k];
+                    }
+                }
+            }
+        }
+    }
 }
 
 int qi_vae_model_decode_rgba(const qi_vae_model_t *v,
@@ -622,6 +671,14 @@ int qi_vae_model_create_preset(const char *path, const char *preset, uint64_t se
         h.latent_channels = 32u;
         h.base_ch         = 128u;
         h.norm_groups     = 32u;
+        h.has_bn          = 1u;
+        h.scaling_factor  = 0.0f;
+        h.shift_factor    = 0.0f;
+        h.bn_eps          = 1e-4f;
+        for (uint32_t k = 0; k < QI_VAE_MAX_BN_CH; ++k) {
+            h.bn_mean[k] = 0.0f;
+            h.bn_var[k]  = 1.0f;
+        }
     } else if (strcmp(preset, "zimage") == 0) {
         h.latent_channels = 16u;
         h.base_ch         = 128u;
@@ -913,10 +970,44 @@ int qi_safetensors_to_tdb3vae(const char *safetensors_path,
     h.ch_mult[0] = 1u; h.ch_mult[1] = 2u; h.ch_mult[2] = 4u; h.ch_mult[3] = 4u;
     h.norm_groups     = (h.base_ch >= 32u) ? 32u : 4u;
     h.has_post_quant  = v_find(items, count, "post_quant_conv.weight") ? 1u : 0u;
-    h.scaling_factor  = 0.3611f;
-    h.shift_factor    = 0.1159f;
     h.norm_eps        = 1e-6f;
     h.data_offset     = QI_TDB3VAE_PAGE_ALIGN;
+
+    const vae_st_t *bn_mean_t = v_find(items, count, "bn.running_mean");
+    const vae_st_t *bn_var_t  = v_find(items, count, "bn.running_var");
+    if (bn_mean_t && bn_var_t) {
+        h.has_bn         = 1u;
+        h.bn_eps         = 1e-4f;
+        h.scaling_factor = 0.0f;
+        h.shift_factor   = 0.0f;
+        const vae_st_t *bn_ts[2] = { bn_mean_t, bn_var_t };
+        float          *bn_dst[2] = { h.bn_mean, h.bn_var };
+        for (int b = 0; b < 2; ++b) {
+            size_t cnt = (bn_ts[b]->ndim >= 1u) ? (size_t)bn_ts[b]->shape[0] : 0u;
+            if (cnt > QI_VAE_MAX_BN_CH) cnt = QI_VAE_MAX_BN_CH;
+            fseeko(in, (off_t)(data_base + bn_ts[b]->s0), SEEK_SET);
+            if (bn_ts[b]->dtype == 0) {
+                if (fread(bn_dst[b], sizeof(float), cnt, in) != cnt) {
+                    free(items); fclose(in); return -5;
+                }
+            } else {
+                uint16_t tmp16[QI_VAE_MAX_BN_CH];
+                if (fread(tmp16, sizeof(uint16_t), cnt, in) != cnt) {
+                    free(items); fclose(in); return -5;
+                }
+                for (size_t i = 0; i < cnt; ++i) {
+                    bn_dst[b][i] = (bn_ts[b]->dtype == 1)
+                        ? qi_fp16_to_fp32(tmp16[i])
+                        : qi_bf16_to_fp32(tmp16[i]);
+                }
+            }
+        }
+    } else {
+        h.has_bn         = 0u;
+        h.bn_eps         = 0.0f;
+        h.scaling_factor = 0.3611f;
+        h.shift_factor   = 0.1159f;
+    }
 
     FILE *out = fopen(tdb3vae_path, "wb");
     if (!out) { free(items); fclose(in); return -6; }

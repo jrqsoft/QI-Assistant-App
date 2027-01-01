@@ -26,24 +26,29 @@ extern "C" {
 #endif
 
 #define QI_TDB3VAE_MAGIC      "QIVAE01"
-#define QI_TDB3VAE_VERSION    1u
+#define QI_TDB3VAE_VERSION    2u
 #define QI_TDB3VAE_PAGE_ALIGN 4096u
 #define QI_VAE_NUM_STAGES     4u
 #define QI_VAE_RES_PER_STAGE  3u
+#define QI_VAE_MAX_BN_CH      128u
 
 typedef struct {
     char     magic[8];        /* "QIVAE01\0" */
-    uint32_t version;         /* QI_TDB3VAE_VERSION */
+    uint32_t version;         /* QI_TDB3VAE_VERSION (2) */
     uint32_t latent_channels; /* 32 (FLUX.2), 16 (Z-Image/FLUX.1), 4 (SDXL/SD1.5) */
     uint32_t base_ch;         /* 128 standard (16 for tiny test preset) */
     uint32_t ch_mult[4];      /* {1, 2, 4, 4} -> decoder stages: [4, 4, 2, 1] * base_ch */
     uint32_t norm_groups;     /* 32 standard (4 for tiny test preset) */
     uint32_t has_post_quant;  /* 1 if 1x1 post_quant_conv is present */
-    float    scaling_factor;  /* e.g. 0.3611 */
-    float    shift_factor;    /* e.g. 0.1159 */
-    float    norm_eps;        /* 1e-6 */
+    uint32_t has_bn;          /* 1 = FLUX.2 BatchNorm2d latent denorm, 0 = scalar scale/shift */
+    float    scaling_factor;  /* Z-Image/FLUX.1 scalar scale (0 when has_bn == 1) */
+    float    shift_factor;    /* Z-Image/FLUX.1 scalar shift (0 when has_bn == 1) */
+    float    norm_eps;        /* GroupNorm epsilon (1e-6) */
+    float    bn_eps;          /* FLUX.2 BatchNorm epsilon (1e-4) */
     uint64_t data_offset;     /* 4096 */
     uint64_t total_bytes;     /* Total 4 KB-aligned file size */
+    float    bn_mean[QI_VAE_MAX_BN_CH]; /* FLUX.2 bn.running_mean [128] (fits in 4 KB header!) */
+    float    bn_var[QI_VAE_MAX_BN_CH];  /* FLUX.2 bn.running_var  [128] */
 } qi_vae_header_t;
 
 /* ResNet block weights stored in FP16 on disk inside mmap */
@@ -96,6 +101,18 @@ void qi_vae_model_close(qi_vae_model_t *vae);
 
 /* Create preset .tdb3vae on disk ("tiny" | "flux2" | "zimage") */
 int qi_vae_model_create_preset(const char *path, const char *preset, uint64_t seed);
+
+/*
+ * Prepare packed DiT latents `[grid_h * grid_w, latent_ch * patch_size^2]` for VAE decode:
+ *  - If `vae->hdr.has_bn == 1` (FLUX.2): applies exact BatchNorm2d denormalization
+ *    `z = z * sqrt(bn_var[k] + bn_eps) + bn_mean[k]` in 128-ch patch space, then unpatchifies.
+ *  - Otherwise (Z-Image / FLUX.1): unpatchifies directly (scalar scale/shift runs in decode).
+ */
+void qi_vae_model_denorm_unpatchify(const qi_vae_model_t *vae,
+                                    const float *packed_latents,
+                                    uint32_t grid_h, uint32_t grid_w,
+                                    uint32_t patch_size,
+                                    float *chw_out);
 
 /*
  * Decode spatial CHW latents `[latent_ch, lat_h, lat_w]` -> `[lat_h*8, lat_w*8, 4]` RGBA

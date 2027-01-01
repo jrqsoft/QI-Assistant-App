@@ -19,12 +19,12 @@
 
 #include "qi_convert.h"
 #include "qi_dit.h"
+#include "qi_qwen3_enc.h"
 #include "qi_vae_model.h"
 #include "qi_vision_api.h"
 #include "qi_vision_module.h"
 
-static pthread_mutex_t  g_vis_lock   = PTHREAD_MUTEX_INITIALIZER;
-static qi_vision_ctx_t *g_active_ctx = NULL;
+static volatile int g_cancel_3stage = 0;
 
 typedef struct {
     JNIEnv   *env;
@@ -34,6 +34,7 @@ typedef struct {
 
 static int jni_progress_bridge(uint32_t step, uint32_t total,
                                const char *stage, void *arg) {
+    if (g_cancel_3stage) return 1;
     jni_prog_t *jp = (jni_prog_t *)arg;
     if (!jp || !jp->cb_obj || !jp->cb_mid) return 0;
     jstring jstage = (*jp->env)->NewStringUTF(jp->env, stage ? stage : "");
@@ -73,17 +74,87 @@ Java_com_jrqsoft_qi_QiVisionModule_nativeExtractPrompt(JNIEnv *env, jclass cls, 
 JNIEXPORT void JNICALL
 Java_com_jrqsoft_qi_QiVisionModule_nativeCancel(JNIEnv *env, jclass cls) {
     (void)env; (void)cls;
-    pthread_mutex_lock(&g_vis_lock);
-    if (g_active_ctx) qi_vision_cancel(g_active_ctx);
-    pthread_mutex_unlock(&g_vis_lock);
+    g_cancel_3stage = 1;
+}
+
+JNIEXPORT void JNICALL
+Java_com_jrqsoft_qi_QiVisionModule_nativeFlushBuffers(JNIEnv *env, jclass cls) {
+    (void)env; (void)cls;
+    qi_vision_flush_buffers();
 }
 
 /*
- * One-shot Flash-as-RAM generation:
- * Maps .tdb3v (+ optional .tdb3vae), runs 4-step DiT + VAE -> PNG, and immediately
- * unmaps before returning so Vision never occupies RAM beside QI-Base3-LLM!
- * Returns "0|<total_ms>|<denoise_ms>|<vae_ms>" on success or "<err_code>|..." on failure.
+ * Strict Zero-Buffer-Leak 3-Stage Sequential Flash-as-RAM Generation:
+ *   Stage 1: Qwen3 `.tdb3t` -> prompt_emb -> MADV_DONTNEED + munmap + flush
+ *   Stage 2: FLUX.2 `.tdb3v` -> latents -> free(prompt_emb) + munmap + flush
+ *   Stage 3: AutoencoderKL `.tdb3vae` -> PNG -> free(all) + munmap + flush!
+ * Returns "0|<total_ms>|<denoise_ms>|<vae_ms>|<text_enc_ms>" on success.
  */
+JNIEXPORT jstring JNICALL
+Java_com_jrqsoft_qi_QiVisionModule_nativeGenerate3Stage(JNIEnv *env, jclass cls,
+                                                        jstring jqwen_path,
+                                                        jstring jdit_path,
+                                                        jstring jvae_path,
+                                                        jstring jprompt,
+                                                        jstring jout_path,
+                                                        jint width, jint height,
+                                                        jint steps, jint n_frames,
+                                                        jint n_threads, jlong seed,
+                                                        jboolean flash_stream,
+                                                        jobject progress_cb) {
+    (void)cls;
+    const char *qwen_path = jqwen_path ? (*env)->GetStringUTFChars(env, jqwen_path, NULL) : NULL;
+    const char *dit_path  = jdit_path  ? (*env)->GetStringUTFChars(env, jdit_path, NULL)  : NULL;
+    const char *vae_path  = jvae_path  ? (*env)->GetStringUTFChars(env, jvae_path, NULL)  : NULL;
+    const char *prompt    = jprompt    ? (*env)->GetStringUTFChars(env, jprompt, NULL)    : "";
+    const char *out_path  = jout_path  ? (*env)->GetStringUTFChars(env, jout_path, NULL)  : NULL;
+
+    g_cancel_3stage = 0;
+
+    jni_prog_t jp = { env, NULL, NULL };
+    if (progress_cb) {
+        jclass ccls = (*env)->GetObjectClass(env, progress_cb);
+        jp.cb_obj = progress_cb;
+        jp.cb_mid = (*env)->GetMethodID(env, ccls, "onProgress", "(IILjava/lang/String;)Z");
+        (*env)->DeleteLocalRef(env, ccls);
+    }
+
+    qi_vision_request_t req;
+    memset(&req, 0, sizeof(req));
+    req.width        = (uint32_t)(width > 0 ? width : 256);
+    req.height       = (uint32_t)(height > 0 ? height : 256);
+    req.n_frames     = (uint32_t)(n_frames > 0 ? n_frames : 1);
+    req.steps        = (uint32_t)(steps >= 0 ? steps : 0);
+    req.n_threads    = (uint32_t)(n_threads >= 0 ? n_threads : 0);
+    req.seed         = (uint64_t)seed;
+    req.flash_stream = flash_stream ? 1 : 0;
+
+    qi_vision_stats_t st;
+    memset(&st, 0, sizeof(st));
+    int rc = qi_vision_generate_3stage_to_file(
+        (qwen_path && qwen_path[0]) ? qwen_path : NULL,
+        dit_path,
+        (vae_path && vae_path[0]) ? vae_path : NULL,
+        prompt, &req, out_path,
+        jp.cb_mid ? jni_progress_bridge : NULL,
+        &jp, &st);
+
+    char res[256];
+    if (rc == 0) {
+        snprintf(res, sizeof(res), "0|%.2f|%.2f|%.2f|%.2f",
+                 st.total_ms, st.denoise_ms, st.vae_ms, st.text_enc_ms);
+    } else {
+        snprintf(res, sizeof(res), "%d|generation failed", rc);
+    }
+
+    if (qwen_path) (*env)->ReleaseStringUTFChars(env, jqwen_path, qwen_path);
+    if (dit_path)  (*env)->ReleaseStringUTFChars(env, jdit_path, dit_path);
+    if (vae_path)  (*env)->ReleaseStringUTFChars(env, jvae_path, vae_path);
+    if (jprompt)   (*env)->ReleaseStringUTFChars(env, jprompt, prompt);
+    if (out_path)  (*env)->ReleaseStringUTFChars(env, jout_path, out_path);
+    return (*env)->NewStringUTF(env, res);
+}
+
 JNIEXPORT jstring JNICALL
 Java_com_jrqsoft_qi_QiVisionModule_nativeGenerateOneShot(JNIEnv *env, jclass cls,
                                                          jstring jdit_path,
@@ -95,62 +166,9 @@ Java_com_jrqsoft_qi_QiVisionModule_nativeGenerateOneShot(JNIEnv *env, jclass cls
                                                          jint n_threads, jlong seed,
                                                          jboolean flash_stream,
                                                          jobject progress_cb) {
-    (void)cls;
-    const char *dit_path = jdit_path ? (*env)->GetStringUTFChars(env, jdit_path, NULL) : NULL;
-    const char *vae_path = jvae_path ? (*env)->GetStringUTFChars(env, jvae_path, NULL) : NULL;
-    const char *prompt   = jprompt   ? (*env)->GetStringUTFChars(env, jprompt, NULL)   : "";
-    const char *out_path = jout_path ? (*env)->GetStringUTFChars(env, jout_path, NULL) : NULL;
-
-    qi_vision_ctx_t *ctx = qi_vision_open_with_vae(dit_path, vae_path);
-    char res[256];
-    if (!ctx) {
-        snprintf(res, sizeof(res), "-2|failed to mmap .tdb3v/.tdb3vae");
-    } else {
-        pthread_mutex_lock(&g_vis_lock);
-        g_active_ctx = ctx;
-        pthread_mutex_unlock(&g_vis_lock);
-
-        jni_prog_t jp = { env, NULL, NULL };
-        if (progress_cb) {
-            jclass ccls = (*env)->GetObjectClass(env, progress_cb);
-            jp.cb_obj = progress_cb;
-            jp.cb_mid = (*env)->GetMethodID(env, ccls, "onProgress", "(IILjava/lang/String;)Z");
-            (*env)->DeleteLocalRef(env, ccls);
-        }
-
-        qi_vision_request_t req;
-        memset(&req, 0, sizeof(req));
-        req.width        = (uint32_t)(width > 0 ? width : 256);
-        req.height       = (uint32_t)(height > 0 ? height : 256);
-        req.n_frames     = (uint32_t)(n_frames > 0 ? n_frames : 1);
-        req.steps        = (uint32_t)(steps >= 0 ? steps : 0);
-        req.n_threads    = (uint32_t)(n_threads >= 0 ? n_threads : 0);
-        req.seed         = (uint64_t)seed;
-        req.flash_stream = flash_stream ? 1 : 0;
-
-        qi_vision_stats_t st;
-        memset(&st, 0, sizeof(st));
-        int rc = qi_vision_generate_to_file(ctx, prompt, &req, out_path,
-                                            jp.cb_mid ? jni_progress_bridge : NULL,
-                                            &jp, &st);
-
-        pthread_mutex_lock(&g_vis_lock);
-        g_active_ctx = NULL;
-        pthread_mutex_unlock(&g_vis_lock);
-        qi_vision_close(ctx); /* Immediate munmap! */
-
-        if (rc == 0) {
-            snprintf(res, sizeof(res), "0|%.2f|%.2f|%.2f", st.total_ms, st.denoise_ms, st.vae_ms);
-        } else {
-            snprintf(res, sizeof(res), "%d|generation failed", rc);
-        }
-    }
-
-    if (dit_path) (*env)->ReleaseStringUTFChars(env, jdit_path, dit_path);
-    if (vae_path) (*env)->ReleaseStringUTFChars(env, jvae_path, vae_path);
-    if (jprompt)  (*env)->ReleaseStringUTFChars(env, jprompt, prompt);
-    if (out_path) (*env)->ReleaseStringUTFChars(env, jout_path, out_path);
-    return (*env)->NewStringUTF(env, res);
+    return Java_com_jrqsoft_qi_QiVisionModule_nativeGenerate3Stage(
+        env, cls, NULL, jdit_path, jvae_path, jprompt, jout_path,
+        width, height, steps, n_frames, n_threads, seed, flash_stream, progress_cb);
 }
 
 JNIEXPORT jint JNICALL
@@ -165,6 +183,7 @@ Java_com_jrqsoft_qi_QiVisionModule_nativeConvertSafetensors(JNIEnv *env, jclass 
                                      NULL, NULL, NULL, NULL, 0u);
     (*env)->ReleaseStringUTFChars(env, jsrc, src);
     (*env)->ReleaseStringUTFChars(env, jdst, dst);
+    qi_vision_flush_buffers();
     return (jint)rc;
 }
 
@@ -177,6 +196,7 @@ Java_com_jrqsoft_qi_QiVisionModule_nativeConvertVaeSafetensors(JNIEnv *env, jcla
     int rc = qi_safetensors_to_tdb3vae(src, dst, NULL, 0u);
     (*env)->ReleaseStringUTFChars(env, jsrc, src);
     (*env)->ReleaseStringUTFChars(env, jdst, dst);
+    qi_vision_flush_buffers();
     return (jint)rc;
 }
 
@@ -192,6 +212,7 @@ Java_com_jrqsoft_qi_QiVisionModule_nativeCreatePreset(JNIEnv *env, jclass cls,
                                   (uint64_t)seed);
     (*env)->ReleaseStringUTFChars(env, jdst, dst);
     (*env)->ReleaseStringUTFChars(env, jpreset, preset);
+    qi_vision_flush_buffers();
     return (jint)rc;
 }
 

@@ -34,6 +34,7 @@ object QiVisionModule {
         val totalMs: Double,
         val denoiseMs: Double,
         val vaeMs: Double,
+        val textEncMs: Double = 0.0,
         val error: String? = null
     )
 
@@ -42,6 +43,10 @@ object QiVisionModule {
 
     @Volatile
     var isEnabled: Boolean = false
+        private set
+
+    @Volatile
+    var qwen3Path: String? = null
         private set
 
     @Volatile
@@ -59,7 +64,7 @@ object QiVisionModule {
         File(context.applicationContext.cacheDir, "qi_vision_out").apply { mkdirs() }
 
     fun defaultMiniModelFile(context: Context): File =
-        File(visionDir(context), "qi_vision_mini_b3_9.tdb3v")
+        File(visionDir(context), "qi_vision_mini_v2_b3_9.tdb3v")
 
     @Synchronized
     private fun ensureLibraryLoaded(): Boolean {
@@ -74,11 +79,12 @@ object QiVisionModule {
     }
 
     @Synchronized
-    fun enable(tdb3vModelPath: String, tdb3vaePath: String? = null): Boolean {
+    fun enable(tdb3vModelPath: String, tdb3vaePath: String? = null, tdb3tQwenPath: String? = null): Boolean {
         if (!File(tdb3vModelPath).exists()) return false
         if (!ensureLibraryLoaded()) return false
         ditPath = tdb3vModelPath
         vaePath = tdb3vaePath?.takeIf { File(it).exists() }
+        qwen3Path = tdb3tQwenPath?.takeIf { File(it).exists() }
         isEnabled = true
         return true
     }
@@ -93,14 +99,21 @@ object QiVisionModule {
             ?: defaultMiniModelFile(context).takeIf { it.exists() }?.absolutePath
             ?: return false
         val vae = QiPrefs.getVisionVaePath(context)?.takeIf { File(it).exists() }
-        return enable(path, vae)
+        val qwen3 = QiPrefs.getVisionQwen3Path(context)?.takeIf { File(it).exists() }
+        return enable(path, vae, qwen3)
     }
 
     @Synchronized
     fun disable() {
         isEnabled = false
+        qwen3Path = null
         ditPath = null
         vaePath = null
+        if (nativeLoaded) nativeFlushBuffers()
+    }
+
+    fun flushBuffers() {
+        if (nativeLoaded) nativeFlushBuffers()
     }
 
     fun backendInfo(): String = if (nativeLoaded) nativeBackendInfo() else "Desligado (0 B RAM)"
@@ -157,11 +170,11 @@ object QiVisionModule {
     ): Result {
         val dit = ditPath
         if (!isEnabled || !nativeLoaded || dit == null) {
-            return Result(false, outputPath, 0.0, 0.0, 0.0, "Módulo Base-3 Vision desligado ou sem .tdb3v.")
+            return Result(false, outputPath, 0.0, 0.0, 0.0, 0.0, "Módulo Base-3 Vision desligado ou sem .tdb3v.")
         }
         val clean = nativeExtractPrompt(prompt).ifBlank { prompt }
-        val raw = nativeGenerateOneShot(
-            dit, vaePath, clean, outputPath,
+        val raw = nativeGenerate3Stage(
+            qwen3Path, dit, vaePath, clean, outputPath,
             width, height, steps, frames, threads, seed, flashStream, progress
         )
         val parts = raw.split("|")
@@ -171,10 +184,11 @@ object QiVisionModule {
                 outputPath = outputPath,
                 totalMs = parts[1].toDoubleOrNull() ?: 0.0,
                 denoiseMs = parts[2].toDoubleOrNull() ?: 0.0,
-                vaeMs = parts[3].toDoubleOrNull() ?: 0.0
+                vaeMs = parts[3].toDoubleOrNull() ?: 0.0,
+                textEncMs = parts.getOrNull(4)?.toDoubleOrNull() ?: 0.0
             )
         } else {
-            Result(false, outputPath, 0.0, 0.0, 0.0, raw)
+            Result(false, outputPath, 0.0, 0.0, 0.0, 0.0, raw)
         }
     }
 
@@ -224,6 +238,12 @@ object QiVisionModule {
     @JvmStatic private external fun nativeDetectIntent(prompt: String): Int
     @JvmStatic private external fun nativeExtractPrompt(prompt: String): String
     @JvmStatic private external fun nativeCancel()
+    @JvmStatic private external fun nativeFlushBuffers()
+    @JvmStatic private external fun nativeGenerate3Stage(
+        qwenPath: String?, ditPath: String, vaePath: String?, prompt: String, outPath: String,
+        width: Int, height: Int, steps: Int, nFrames: Int, nThreads: Int,
+        seed: Long, flashStream: Boolean, progressCb: ProgressCallback?
+    ): String
     @JvmStatic private external fun nativeGenerateOneShot(
         ditPath: String, vaePath: String?, prompt: String, outPath: String,
         width: Int, height: Int, steps: Int, nFrames: Int, nThreads: Int,
