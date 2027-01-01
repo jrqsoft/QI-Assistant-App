@@ -73,82 +73,122 @@ static void q3_head_rms_norm(float *x, const float *w, uint32_t seq_len,
     }
 }
 
-/* Qwen3 split-half (NeoX) RoPE: pairs (i, i + head_dim/2), theta = 1,000,000 */
-static void q3_apply_rope_neox(float *x, uint32_t seq_len, uint32_t n_heads,
-                               uint32_t head_dim, float theta) {
+/* Precompute Qwen3 split-half (NeoX) RoPE cos/sin table ONCE per prompt (theta = 1,000,000) */
+static void q3_build_rope_table(uint32_t seq_len, uint32_t head_dim, float theta,
+                                float *cos_tab, float *sin_tab) {
     const uint32_t half = head_dim / 2u;
     const float log_theta = logf(theta > 1.0f ? theta : 1000000.0f);
+    float inv_freq[128];
+    for (uint32_t i = 0; i < half && i < 128u; ++i) {
+        inv_freq[i] = expf(-log_theta * (2.0f * (float)i) / (float)head_dim);
+    }
     for (uint32_t s = 0; s < seq_len; ++s) {
+        float *cs = cos_tab + (size_t)s * half;
+        float *sn = sin_tab + (size_t)s * half;
+        for (uint32_t i = 0; i < half; ++i) {
+            float ang = (float)s * inv_freq[i];
+            cs[i] = cosf(ang);
+            sn[i] = sinf(ang);
+        }
+    }
+}
+
+static void q3_apply_rope_table(float *x, uint32_t seq_len, uint32_t n_heads,
+                                uint32_t head_dim, const float *cos_tab, const float *sin_tab) {
+    const uint32_t half = head_dim / 2u;
+    for (uint32_t s = 0; s < seq_len; ++s) {
+        const float *cs = cos_tab + (size_t)s * half;
+        const float *sn = sin_tab + (size_t)s * half;
         for (uint32_t h = 0; h < n_heads; ++h) {
             float *v = x + ((size_t)s * n_heads + h) * head_dim;
             for (uint32_t i = 0; i < half; ++i) {
-                float freq = expf(-log_theta * (2.0f * (float)i) / (float)head_dim);
-                float ang  = (float)s * freq;
-                float c = cosf(ang), sn = sinf(ang);
+                float c = cs[i], si = sn[i];
                 float x0 = v[i];
                 float x1 = v[i + half];
-                v[i]        = x0 * c - x1 * sn;
-                v[i + half] = x1 * c + x0 * sn;
+                v[i]        = x0 * c - x1 * si;
+                v[i + half] = x1 * c + x0 * si;
             }
         }
     }
 }
 
-/* Causal + Padding-Masked GQA Attention (32 Q heads, 8 KV heads) */
-static void q3_causal_gqa_attention(const float *Q, const float *K, const float *V,
-                                    const uint8_t *attn_mask, uint32_t seq_len,
-                                    uint32_t n_heads, uint32_t n_kv_heads,
-                                    uint32_t head_dim, float *O, float *scores_buf) {
-    const float scale = 1.0f / sqrtf((float)head_dim);
-    const uint32_t q_stride  = n_heads * head_dim;
-    const uint32_t kv_stride = n_kv_heads * head_dim;
-    const uint32_t group     = (n_kv_heads > 0u) ? (n_heads / n_kv_heads) : 1u;
+/* Multithreaded Causal + Padding-Masked GQA Attention (32 Q heads, 8 KV heads) */
+typedef struct {
+    const float   *Q, *K, *V;
+    const uint8_t *attn_mask;
+    uint32_t       seq_len, n_heads, n_kv_heads, head_dim;
+    float         *O;
+} q3_gqa_ctx_t;
 
-    for (uint32_t h = 0; h < n_heads; ++h) {
+static void q3_gqa_heads_worker(uint32_t h_start, uint32_t h_end, uint32_t tid, void *arg) {
+    (void)tid;
+    const q3_gqa_ctx_t *c = (const q3_gqa_ctx_t *)arg;
+    const uint32_t S         = c->seq_len;
+    const uint32_t HD        = c->head_dim;
+    const uint32_t q_stride  = c->n_heads * HD;
+    const uint32_t kv_stride = c->n_kv_heads * HD;
+    const uint32_t group     = (c->n_kv_heads > 0u) ? (c->n_heads / c->n_kv_heads) : 1u;
+    const float    scale     = 1.0f / sqrtf((float)HD);
+
+    float stack_scores[512];
+    float *scores = (S <= 512u) ? stack_scores : (float *)malloc((size_t)S * sizeof(float));
+    if (!scores) return;
+
+    for (uint32_t h = h_start; h < h_end; ++h) {
         const uint32_t kvh = h / group;
-        for (uint32_t i = 0; i < seq_len; ++i) {
-            const float *qi = Q + (size_t)i * q_stride + (size_t)h * head_dim;
-            float *oi = O + (size_t)i * q_stride + (size_t)h * head_dim;
+        for (uint32_t i = 0; i < S; ++i) {
+            const float *qi = c->Q + (size_t)i * q_stride + (size_t)h * HD;
+            float *oi = c->O + (size_t)i * q_stride + (size_t)h * HD;
 
             float max_s = -1e30f;
             uint32_t valid_cnt = 0u;
             for (uint32_t j = 0; j <= i; ++j) {
-                if (attn_mask && !attn_mask[j]) {
-                    scores_buf[j] = -1e30f;
+                if (c->attn_mask && !c->attn_mask[j]) {
+                    scores[j] = -1e30f;
                     continue;
                 }
-                const float *kj = K + (size_t)j * kv_stride + (size_t)kvh * head_dim;
+                const float *kj = c->K + (size_t)j * kv_stride + (size_t)kvh * HD;
                 float dot = 0.0f;
-                for (uint32_t d = 0; d < head_dim; ++d) dot += qi[d] * kj[d];
+                for (uint32_t d = 0; d < HD; ++d) dot += qi[d] * kj[d];
                 float s = dot * scale;
-                scores_buf[j] = s;
+                scores[j] = s;
                 if (s > max_s) max_s = s;
                 valid_cnt++;
             }
 
-            memset(oi, 0, (size_t)head_dim * sizeof(float));
+            memset(oi, 0, (size_t)HD * sizeof(float));
             if (valid_cnt == 0u) continue;
 
             float sum_exp = 0.0f;
             for (uint32_t j = 0; j <= i; ++j) {
-                if (attn_mask && !attn_mask[j]) {
-                    scores_buf[j] = 0.0f;
+                if (c->attn_mask && !c->attn_mask[j]) {
+                    scores[j] = 0.0f;
                     continue;
                 }
-                float w = expf(scores_buf[j] - max_s);
-                scores_buf[j] = w;
+                float w = expf(scores[j] - max_s);
+                scores[j] = w;
                 sum_exp += w;
             }
             float inv_sum = (sum_exp > 1e-12f) ? (1.0f / sum_exp) : 0.0f;
 
             for (uint32_t j = 0; j <= i; ++j) {
-                float w = scores_buf[j] * inv_sum;
+                float w = scores[j] * inv_sum;
                 if (w == 0.0f) continue;
-                const float *vj = V + (size_t)j * kv_stride + (size_t)kvh * head_dim;
-                for (uint32_t d = 0; d < head_dim; ++d) oi[d] += w * vj[d];
+                const float *vj = c->V + (size_t)j * kv_stride + (size_t)kvh * HD;
+                for (uint32_t d = 0; d < HD; ++d) oi[d] += w * vj[d];
             }
         }
     }
+
+    if (scores != stack_scores) free(scores);
+}
+
+static void q3_causal_gqa_attention(const float *Q, const float *K, const float *V,
+                                    const uint8_t *attn_mask, uint32_t seq_len,
+                                    uint32_t n_heads, uint32_t n_kv_heads,
+                                    uint32_t head_dim, uint32_t n_threads, float *O) {
+    q3_gqa_ctx_t ctx = { Q, K, V, attn_mask, seq_len, n_heads, n_kv_heads, head_dim, O };
+    qi_b3_parallel_for(n_heads, n_threads, q3_gqa_heads_worker, &ctx);
 }
 
 /* ============================================================================
@@ -600,26 +640,28 @@ void qi_qwen3_enc_close(qi_qwen3_enc_t *enc) {
  * 4. Forward Pass (Layers 0..last_extract_layer -> Concatenated [seq x 3*D])
  * ============================================================================ */
 
-int qi_qwen3_enc_encode(const qi_qwen3_enc_t *enc,
-                        const char *prompt,
-                        uint32_t n_threads,
-                        int flash_stream,
-                        float **out_emb,
-                        uint32_t *out_seq_len,
-                        uint32_t *out_text_dim) {
+int qi_qwen3_enc_encode_ex(const qi_qwen3_enc_t *enc,
+                           const char *prompt,
+                           uint32_t n_threads,
+                           int flash_stream,
+                           qi_qwen3_progress_fn progress_cb,
+                           void *progress_ctx,
+                           float **out_emb,
+                           uint32_t *out_seq_len,
+                           uint32_t *out_text_dim) {
     if (!enc || !out_emb || !out_seq_len || !out_text_dim) return -1;
 
     const qi_qwen3_header_t *h = &enc->hdr;
-    const uint32_t S   = h->max_seq_len;
-    const uint32_t D   = h->hidden_size;
-    const uint32_t M   = h->intermediate_size;
-    const uint32_t NH  = h->n_heads;
-    const uint32_t NKV = h->n_kv_heads;
-    const uint32_t HD  = h->head_dim;
-    const uint32_t QD  = NH * HD;
-    const uint32_t KVD = NKV * HD;
-    const uint32_t NE  = h->n_extract_layers;
-    const uint32_t TD  = NE * D;
+    const uint32_t S_max = h->max_seq_len;
+    const uint32_t D     = h->hidden_size;
+    const uint32_t M     = h->intermediate_size;
+    const uint32_t NH    = h->n_heads;
+    const uint32_t NKV   = h->n_kv_heads;
+    const uint32_t HD    = h->head_dim;
+    const uint32_t QD    = NH * HD;
+    const uint32_t KVD   = NKV * HD;
+    const uint32_t NE    = h->n_extract_layers;
+    const uint32_t TD    = NE * D;
     const uint32_t threads = (n_threads > 0u) ? n_threads : 4u;
 
     uint32_t last_layer = 0u;
@@ -631,36 +673,53 @@ int qi_qwen3_enc_encode(const qi_qwen3_enc_t *enc,
     qi_qwen3_enc_t run_enc = *enc;
     run_enc.flash_stream = flash_stream;
 
+    uint32_t *token_ids = (uint32_t *)malloc((size_t)S_max * sizeof(uint32_t));
+    uint8_t  *attn_mask = (uint8_t  *)malloc((size_t)S_max * sizeof(uint8_t));
+    if (!token_ids || !attn_mask) {
+        free(token_ids); free(attn_mask);
+        return -3;
+    }
+
+    /* 1. Tokenize with FLUX.2 Qwen3 chat template & right-padding.
+     *    Use compact active sequence length (multiple of 64, min 64 when max_seq >= 64)
+     *    preserving bit-exact real prompt tokens + 16..48 padding sink tokens for mobile speed! */
+    uint32_t n_real = q3_tokenize_flux2_chat(&run_enc, prompt, token_ids, attn_mask);
+    uint32_t S = S_max;
+    if (S_max > 64u) {
+        uint32_t want = ((n_real + 16u + 63u) & ~63u);
+        if (want < 64u) want = 64u;
+        if (want < S_max) S = want;
+    }
+
     uint32_t max_in = D;
     if (QD > max_in) max_in = QD;
     if (M  > max_in) max_in = M;
     size_t lut_stride = (size_t)(max_in / 4u) * 16u;
 
-    uint32_t *token_ids  = (uint32_t *)malloc((size_t)S * sizeof(uint32_t));
-    uint8_t  *attn_mask  = (uint8_t  *)malloc((size_t)S * sizeof(uint8_t));
-    float    *hidden     = (float    *)malloc((size_t)S * D * sizeof(float));
-    float    *norm_buf   = (float    *)malloc((size_t)S * D * sizeof(float));
-    float    *Q_buf      = (float    *)malloc((size_t)S * QD * sizeof(float));
-    float    *K_buf      = (float    *)malloc((size_t)S * KVD * sizeof(float));
-    float    *V_buf      = (float    *)malloc((size_t)S * KVD * sizeof(float));
-    float    *attn_out   = (float    *)malloc((size_t)S * QD * sizeof(float));
-    float    *proj_out   = (float    *)malloc((size_t)S * D * sizeof(float));
-    float    *mlp_gate   = (float    *)malloc((size_t)S * M * sizeof(float));
-    float    *mlp_up     = (float    *)malloc((size_t)S * M * sizeof(float));
-    float    *scores_buf = (float    *)malloc((size_t)S * sizeof(float));
-    int16_t  *lut_sc     = (int16_t  *)malloc((size_t)S * lut_stride * sizeof(int16_t));
-    float    *final_emb  = (float    *)malloc((size_t)S * TD * sizeof(float));
+    float   *hidden    = (float   *)malloc((size_t)S * D * sizeof(float));
+    float   *norm_buf  = (float   *)malloc((size_t)S * D * sizeof(float));
+    float   *Q_buf     = (float   *)malloc((size_t)S * QD * sizeof(float));
+    float   *K_buf     = (float   *)malloc((size_t)S * KVD * sizeof(float));
+    float   *V_buf     = (float   *)malloc((size_t)S * KVD * sizeof(float));
+    float   *attn_out  = (float   *)malloc((size_t)S * QD * sizeof(float));
+    float   *proj_out  = (float   *)malloc((size_t)S * D * sizeof(float));
+    float   *mlp_gate  = (float   *)malloc((size_t)S * M * sizeof(float));
+    float   *mlp_up    = (float   *)malloc((size_t)S * M * sizeof(float));
+    float   *rope_cos  = (float   *)malloc((size_t)S * (HD / 2u) * sizeof(float));
+    float   *rope_sin  = (float   *)malloc((size_t)S * (HD / 2u) * sizeof(float));
+    int16_t *lut_sc    = (int16_t *)malloc((size_t)S * lut_stride * sizeof(int16_t));
+    float   *final_emb = (float   *)malloc((size_t)S * TD * sizeof(float));
 
-    if (!token_ids || !attn_mask || !hidden || !norm_buf || !Q_buf || !K_buf || !V_buf ||
-        !attn_out || !proj_out || !mlp_gate || !mlp_up || !scores_buf || !lut_sc || !final_emb) {
+    if (!hidden || !norm_buf || !Q_buf || !K_buf || !V_buf || !attn_out || !proj_out ||
+        !mlp_gate || !mlp_up || !rope_cos || !rope_sin || !lut_sc || !final_emb) {
         free(token_ids); free(attn_mask); free(hidden); free(norm_buf);
         free(Q_buf); free(K_buf); free(V_buf); free(attn_out); free(proj_out);
-        free(mlp_gate); free(mlp_up); free(scores_buf); free(lut_sc); free(final_emb);
+        free(mlp_gate); free(mlp_up); free(rope_cos); free(rope_sin);
+        free(lut_sc); free(final_emb);
         return -3;
     }
 
-    /* 1. Tokenize with FLUX.2 Qwen3 chat template & right-padding */
-    (void)q3_tokenize_flux2_chat(&run_enc, prompt, token_ids, attn_mask);
+    q3_build_rope_table(S, HD, h->rope_theta, rope_cos, rope_sin);
 
     /* 2. Embedding lookup (FP16 -> FP32) + immediate MADV_DONTNEED eviction of 742 MB table! */
     for (uint32_t s = 0; s < S; ++s) {
@@ -676,7 +735,13 @@ int qi_qwen3_enc_encode(const qi_qwen3_enc_t *enc,
     q3_evict_pages(&run_enc, enc->embed_start, enc->embed_len);
 
     /* 3. Run layers 0..last_layer ONLY, saving extracted layers directly into final_emb */
+    int rc = 0;
+    const uint32_t total_layers = last_layer + 1u;
     for (uint32_t l = 0; l <= last_layer; ++l) {
+        if (progress_cb && progress_cb(l, total_layers, progress_ctx) != 0) {
+            rc = -10;
+            break;
+        }
         const qi_qwen3_layer_t *lyr = &enc->layers[l];
 
         /* Pre-attention RMSNorm + Base-3 Q/K/V projections */
@@ -685,15 +750,15 @@ int qi_qwen3_enc_encode(const qi_qwen3_enc_t *enc,
         qi_b3_gemm(&lyr->k_proj, norm_buf, S, NULL, K_buf, lut_sc, threads);
         qi_b3_gemm(&lyr->v_proj, norm_buf, S, NULL, V_buf, lut_sc, threads);
 
-        /* Per-head Q/K RMSNorm + Split-Half NeoX RoPE */
+        /* Per-head Q/K RMSNorm + Precomputed Split-Half NeoX RoPE */
         q3_head_rms_norm(Q_buf, lyr->q_norm_w, S, NH,  HD, h->rms_eps);
         q3_head_rms_norm(K_buf, lyr->k_norm_w, S, NKV, HD, h->rms_eps);
-        q3_apply_rope_neox(Q_buf, S, NH,  HD, h->rope_theta);
-        q3_apply_rope_neox(K_buf, S, NKV, HD, h->rope_theta);
+        q3_apply_rope_table(Q_buf, S, NH,  HD, rope_cos, rope_sin);
+        q3_apply_rope_table(K_buf, S, NKV, HD, rope_cos, rope_sin);
 
-        /* Causal + Padding-Masked GQA Attention + Base-3 O-Proj + Residual */
+        /* Multithreaded Causal + Padding-Masked GQA Attention + Base-3 O-Proj + Residual */
         q3_causal_gqa_attention(Q_buf, K_buf, V_buf, attn_mask, S, NH, NKV, HD,
-                                attn_out, scores_buf);
+                                threads, attn_out);
         qi_b3_gemm(&lyr->o_proj, attn_out, S, NULL, proj_out, lut_sc, threads);
         for (size_t i = 0; i < (size_t)S * D; ++i) hidden[i] += proj_out[i];
 
@@ -722,12 +787,58 @@ int qi_qwen3_enc_encode(const qi_qwen3_enc_t *enc,
 
     free(token_ids); free(attn_mask); free(hidden); free(norm_buf);
     free(Q_buf); free(K_buf); free(V_buf); free(attn_out); free(proj_out);
-    free(mlp_gate); free(mlp_up); free(scores_buf); free(lut_sc);
+    free(mlp_gate); free(mlp_up); free(rope_cos); free(rope_sin); free(lut_sc);
 
+    if (rc != 0) {
+        free(final_emb);
+        return rc;
+    }
+
+    if (progress_cb) progress_cb(total_layers, total_layers, progress_ctx);
     *out_emb      = final_emb;
     *out_seq_len  = S;
     *out_text_dim = TD;
     return 0;
+}
+
+int qi_qwen3_enc_encode(const qi_qwen3_enc_t *enc,
+                        const char *prompt,
+                        uint32_t n_threads,
+                        int flash_stream,
+                        float **out_emb,
+                        uint32_t *out_seq_len,
+                        uint32_t *out_text_dim) {
+    return qi_qwen3_enc_encode_ex(enc, prompt, n_threads, flash_stream, NULL, NULL,
+                                  out_emb, out_seq_len, out_text_dim);
+}
+
+int qi_qwen3_encode_oneshot_ex(const char *tdb3t_path,
+                               const char *prompt,
+                               uint32_t n_threads,
+                               int flash_stream,
+                               qi_qwen3_progress_fn progress_cb,
+                               void *progress_ctx,
+                               float **out_emb,
+                               uint32_t *out_seq_len,
+                               uint32_t *out_text_dim,
+                               double *out_ms) {
+    if (!tdb3t_path || !out_emb || !out_seq_len || !out_text_dim) return -1;
+    double t0 = qi_now_ms();
+
+    qi_qwen3_enc_t enc;
+    int rc = qi_qwen3_enc_open(tdb3t_path, &enc);
+    if (rc != 0) return rc;
+
+    rc = qi_qwen3_enc_encode_ex(&enc, prompt, n_threads, flash_stream,
+                                progress_cb, progress_ctx,
+                                out_emb, out_seq_len, out_text_dim);
+
+    /* Zero-buffer-leak guarantee: evict & unmap Qwen3 IMMEDIATELY before Stage 2! */
+    qi_qwen3_enc_close(&enc);
+
+    double t1 = qi_now_ms();
+    if (out_ms) *out_ms = t1 - t0;
+    return rc;
 }
 
 int qi_qwen3_encode_oneshot(const char *tdb3t_path,
@@ -738,22 +849,8 @@ int qi_qwen3_encode_oneshot(const char *tdb3t_path,
                             uint32_t *out_seq_len,
                             uint32_t *out_text_dim,
                             double *out_ms) {
-    if (!tdb3t_path || !out_emb || !out_seq_len || !out_text_dim) return -1;
-    double t0 = qi_now_ms();
-
-    qi_qwen3_enc_t enc;
-    int rc = qi_qwen3_enc_open(tdb3t_path, &enc);
-    if (rc != 0) return rc;
-
-    rc = qi_qwen3_enc_encode(&enc, prompt, n_threads, flash_stream,
-                             out_emb, out_seq_len, out_text_dim);
-
-    /* Zero-buffer-leak guarantee: evict & unmap Qwen3 IMMEDIATELY before Stage 2! */
-    qi_qwen3_enc_close(&enc);
-
-    double t1 = qi_now_ms();
-    if (out_ms) *out_ms = t1 - t0;
-    return rc;
+    return qi_qwen3_encode_oneshot_ex(tdb3t_path, prompt, n_threads, flash_stream, NULL, NULL,
+                                      out_emb, out_seq_len, out_text_dim, out_ms);
 }
 
 /* ============================================================================

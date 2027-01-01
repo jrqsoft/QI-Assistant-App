@@ -59,6 +59,8 @@ class QiOverlayService : Service(), QiEngine.Listener {
 
         private const val CHANNEL_ID = "qi_overlay_channel"
         private const val NOTIFICATION_ID = 1064
+        private const val VISION_DONE_CHANNEL_ID = "qi_vision_done_channel"
+        private const val VISION_DONE_NOTIFICATION_ID = 1065
 
         @Volatile
         var isRunning: Boolean = false
@@ -117,10 +119,14 @@ class QiOverlayService : Service(), QiEngine.Listener {
     private var isListening = false
     private var isSpeaking = false
     private var isGenerating = false
+    @Volatile
+    private var isVisionGenerating = false
     private var isExpanded = false
     private var isPanelOpen = false
     private var lastPrompt: String = ""
     private var askSeq: Long = 0L
+    @Volatile
+    private var visionJobSeq: Long = 0L
     private var activeStreamTextView: TextView? = null
     private var latestStatus: QiStatus? = null
 
@@ -200,10 +206,25 @@ class QiOverlayService : Service(), QiEngine.Listener {
                 setShowBadge(false)
             }
             mgr.createNotificationChannel(channel)
+
+            val doneChannel = NotificationChannel(
+                VISION_DONE_CHANNEL_ID,
+                "Base-3 Vision (Imagens & Vídeos Prontos)",
+                NotificationManager.IMPORTANCE_HIGH
+            ).apply {
+                description = "Avisa quando uma imagem ou vídeo gerado em segundo plano ficar pronto."
+                setShowBadge(true)
+            }
+            mgr.createNotificationChannel(doneChannel)
         }
     }
 
-    private fun buildNotification(): Notification {
+    private fun buildNotification(
+        customTitle: String? = null,
+        customText: String? = null,
+        progressMax: Int = 0,
+        progressCur: Int = 0
+    ): Notification {
         val openAppIntent = PendingIntent.getActivity(
             this,
             0,
@@ -223,15 +244,72 @@ class QiOverlayService : Service(), QiEngine.Listener {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
 
-        return NotificationCompat.Builder(this, CHANNEL_ID)
+        val builder = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_qi_notif)
-            .setContentTitle(getString(R.string.notif_title))
-            .setContentText(getString(R.string.notif_text))
+            .setContentTitle(customTitle ?: getString(R.string.notif_title))
+            .setContentText(customText ?: getString(R.string.notif_text))
             .setOngoing(true)
-            .setContentIntent(openAppIntent)
+            .setOnlyAlertOnce(true)
+            .setContentIntent(if (customTitle != null) openPanelIntent else openAppIntent)
             .addAction(0, getString(R.string.action_open_assistant), openPanelIntent)
             .addAction(0, getString(R.string.action_stop), stopIntent)
-            .build()
+
+        if (progressMax > 0) {
+            builder.setProgress(progressMax, progressCur.coerceIn(0, progressMax), false)
+        }
+        return builder.build()
+    }
+
+    private fun updateVisionProgressNotification(title: String, detail: String, cur: Int, max: Int) {
+        try {
+            val mgr = getSystemService(NotificationManager::class.java)
+            mgr.notify(NOTIFICATION_ID, buildNotification(title, detail, max, cur))
+        } catch (_: Exception) { }
+    }
+
+    private fun restoreIdleNotification() {
+        try {
+            val mgr = getSystemService(NotificationManager::class.java)
+            mgr.notify(NOTIFICATION_ID, buildNotification())
+        } catch (_: Exception) { }
+    }
+
+    private fun postVisionDoneNotification(
+        isVideo: Boolean,
+        prompt: String,
+        totalMs: Long,
+        bmp: android.graphics.Bitmap?
+    ) {
+        try {
+            val openPanelIntent = PendingIntent.getService(
+                this,
+                3,
+                Intent(this, QiOverlayService::class.java).apply { action = ACTION_OPEN_PANEL },
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            )
+            val secStr = if (totalMs >= 1000L) String.format("%.1fs", totalMs / 1000.0) else "${totalMs}ms"
+            val title = if (isVideo) "🎬 Vídeo Base-3 pronto!" else "📸 Imagem Base-3 pronta!"
+            val body = "\"$prompt\" · $secStr · 🧹 RAM limpa (toque para abrir e salvar)"
+            val builder = NotificationCompat.Builder(this, VISION_DONE_CHANNEL_ID)
+                .setSmallIcon(R.drawable.ic_qi_notif)
+                .setContentTitle(title)
+                .setContentText(body)
+                .setAutoCancel(true)
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setDefaults(NotificationCompat.DEFAULT_ALL)
+                .setContentIntent(openPanelIntent)
+
+            if (bmp != null) {
+                builder.setLargeIcon(bmp)
+                builder.setStyle(
+                    NotificationCompat.BigPictureStyle()
+                        .bigPicture(bmp)
+                        .setSummaryText(body)
+                )
+            }
+            val mgr = getSystemService(NotificationManager::class.java)
+            mgr.notify(VISION_DONE_NOTIFICATION_ID, builder.build())
+        } catch (_: Exception) { }
     }
 
     private fun overlayWindowType(): Int =
@@ -467,13 +545,23 @@ class QiOverlayService : Service(), QiEngine.Listener {
         }
 
         btnMinimize.setOnClickListener {
-            engine.cancelActiveGeneration()
-            isGenerating = false
-            updateSendStopButtonUi()
+            if (!isVisionGenerating) {
+                engine.cancelActiveGeneration()
+                isGenerating = false
+                updateSendStopButtonUi()
+            } else {
+                Toast.makeText(
+                    this,
+                    "🎨 Gerando em segundo plano — aviso por notificação quando ficar pronto!",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
             closePanel()
         }
         btnCloseService.setOnClickListener {
             engine.cancelActiveGeneration()
+            visionJobSeq++
+            isVisionGenerating = false
             QiVisionModule.cancel()
             stopSelf()
         }
@@ -488,9 +576,14 @@ class QiOverlayService : Service(), QiEngine.Listener {
         btnMic?.setOnClickListener { toggleVoiceListening() }
 
         btnSend.setOnClickListener {
-            if (isGenerating) {
+            if (isGenerating || isVisionGenerating) {
+                if (isVisionGenerating) {
+                    visionJobSeq++
+                    isVisionGenerating = false
+                    QiVisionModule.cancel()
+                    restoreIdleNotification()
+                }
                 engine.cancelActiveGeneration()
-                QiVisionModule.cancel()
                 isGenerating = false
                 updateSendStopButtonUi()
                 tvPanelLatency?.text = "⏹️ Interrompido"
@@ -509,7 +602,6 @@ class QiOverlayService : Service(), QiEngine.Listener {
             ) {
                 if (isGenerating) {
                     engine.cancelActiveGeneration()
-                    QiVisionModule.cancel()
                     isGenerating = false
                     updateSendStopButtonUi()
                 }
@@ -616,7 +708,7 @@ class QiOverlayService : Service(), QiEngine.Listener {
 
     private fun updateSendStopButtonUi() {
         val btn = btnSendView ?: return
-        if (isGenerating) {
+        if (isGenerating || isVisionGenerating) {
             btn.setBackgroundResource(R.drawable.bg_mic_active)
             btn.setImageResource(R.drawable.ic_stop)
         } else {
@@ -791,14 +883,15 @@ class QiOverlayService : Service(), QiEngine.Listener {
             .trim('"', '\'', '“', '”')
             .ifBlank { prompt.trim().trim('"', '\'', '“', '”') }
         val steps = 4
-        val fullFlux2 = QiVisionModule.isFullFlux2Ready()
-        val imgW = when {
-            isVideo -> 128
-            fullFlux2 -> 384
-            else -> 256
-        }
+        val imgW = if (isVideo) 128 else 256
         val imgH = imgW
         val frames = if (isVideo) 4 else 1
+
+        /* Mark Vision job independently of LLM askSeq so minimizing or chatting NEVER cancels it! */
+        val myVisionSeq = ++visionJobSeq
+        isGenerating = false
+        isVisionGenerating = true
+        updateSendStopButtonUi()
 
         /* Expand chat panel height so both the inline image AND Save button fit without scrolling */
         if (!isExpanded) {
@@ -808,10 +901,16 @@ class QiOverlayService : Service(), QiEngine.Listener {
 
         val placeholder = appendBubble(
             isUser = false,
-            text = "🎨 Gerando ${if (isVideo) "vídeo ($frames frames)" else "imagem"} Base-3: \"$cleanPrompt\"...",
-            badge = "🎨 BASE-3 VISION · Flash-as-RAM"
+            text = "🎨 Gerando ${if (isVideo) "vídeo ($frames frames)" else "imagem"} Base-3: \"$cleanPrompt\"...\n(Pode minimizar a bolha — aviso por notificação quando terminar!)",
+            badge = "🎨 BASE-3 VISION · Em segundo plano"
         )
-        tvPanelLatency?.text = "🎨 Base-3 Vision · 0/$steps"
+        tvPanelLatency?.text = "🧠 Etapa 1/3 · Iniciando Base-3 Vision..."
+        updateVisionProgressNotification(
+            title = if (isVideo) "🎬 Gerando vídeo Base-3..." else "🎨 Gerando imagem Base-3...",
+            detail = "Etapa 1/3 · Preparando \"$cleanPrompt\"",
+            cur = 2,
+            max = 100
+        )
 
         Thread {
             val ts = System.currentTimeMillis()
@@ -822,6 +921,7 @@ class QiOverlayService : Service(), QiEngine.Listener {
                 File(outDir, "qi_image_$ts.png").absolutePath
             }
 
+            var lastNotifMs = 0L
             val result = QiVisionModule.generate(
                 prompt = cleanPrompt,
                 outputPath = targetPath,
@@ -834,14 +934,49 @@ class QiOverlayService : Service(), QiEngine.Listener {
                 flashStream = true,
                 progress = object : QiVisionModule.ProgressCallback {
                     override fun onProgress(step: Int, totalSteps: Int, stage: String): Boolean {
-                        if (currentSeq != askSeq) return true
-                        mainHandler.post {
-                            if (currentSeq != askSeq) return@post
-                            val msg = when {
-                                stage.startsWith("stage1") -> "🧠 Stage 1/3 · Qwen3 Prompt..."
-                                stage.startsWith("stage3") -> "🖼️ Stage 3/3 · VAE + Limpando RAM..."
-                                else -> "🎨 Stage 2/3 · FLUX.2 Passo $step/$totalSteps"
+                        if (myVisionSeq != visionJobSeq) return true
+                        val pct: Int
+                        val msg: String
+                        when {
+                            stage.startsWith("stage1_qwen3_") -> {
+                                val frac = stage.removePrefix("stage1_qwen3_")
+                                pct = if (totalSteps > 0) ((step * 25) / totalSteps).coerceIn(1, 25) else 10
+                                msg = "🧠 Etapa 1/3 · Qwen3 $frac ($pct%)"
                             }
+                            stage.startsWith("stage1") -> {
+                                pct = 2
+                                msg = "🧠 Etapa 1/3 · Qwen3 Prompt..."
+                            }
+                            stage.startsWith("stage2_") -> {
+                                /* stage2_s1/4_b7/25 -> "Passo 1/4 · Bloco 7/25" */
+                                val pretty = stage.removePrefix("stage2_")
+                                    .replace("s", "Passo ")
+                                    .replace("_b", " · Bloco ")
+                                pct = if (totalSteps > 0) (26 + (step * 64) / totalSteps).coerceIn(26, 90) else 50
+                                msg = "🎨 Etapa 2/3 · FLUX.2 $pretty ($pct%)"
+                            }
+                            stage.startsWith("stage3") -> {
+                                pct = 93
+                                msg = "🖼️ Etapa 3/3 · VAE + Limpando RAM (93%)"
+                            }
+                            else -> {
+                                pct = if (totalSteps > 0) (26 + (step * 64) / totalSteps).coerceIn(26, 90) else 50
+                                msg = "🎨 Etapa 2/3 · FLUX.2 Passo $step/$totalSteps ($pct%)"
+                            }
+                        }
+                        val now = System.currentTimeMillis()
+                        val shouldNotify = (now - lastNotifMs >= 700L) || stage.startsWith("stage3")
+                        if (shouldNotify) {
+                            lastNotifMs = now
+                            updateVisionProgressNotification(
+                                title = if (isVideo) "🎬 Base-3 Vision ($pct%)" else "🎨 Base-3 Vision ($pct%)",
+                                detail = msg,
+                                cur = pct,
+                                max = 100
+                            )
+                        }
+                        mainHandler.post {
+                            if (myVisionSeq != visionJobSeq) return@post
                             tvPanelLatency?.text = msg
                             placeholder.badge?.text = msg
                         }
@@ -851,9 +986,10 @@ class QiOverlayService : Service(), QiEngine.Listener {
             )
 
             mainHandler.post {
-                if (currentSeq != askSeq) return@post
-                isGenerating = false
+                if (myVisionSeq != visionJobSeq) return@post
+                isVisionGenerating = false
                 updateSendStopButtonUi()
+                restoreIdleNotification()
 
                 if (!result.ok) {
                     placeholder.badge?.text = "⚠️ BASE-3 VISION"
@@ -867,7 +1003,8 @@ class QiOverlayService : Service(), QiEngine.Listener {
                 val previewFile = if (isVideo) File("${targetPath}_000.png") else File(targetPath)
                 val bmp = if (previewFile.exists()) BitmapFactory.decodeFile(previewFile.absolutePath) else null
                 val totalMs = result.totalMs.toLong().coerceAtLeast(1L)
-                val badgeDone = "🎨 BASE-3 VISION · ${imgW}×${imgH} · ${totalMs} ms · 🧹 RAM limpa"
+                val secLabel = if (totalMs >= 1000L) String.format("%.1fs", totalMs / 1000.0) else "${totalMs}ms"
+                val badgeDone = "🎨 BASE-3 VISION · ${imgW}×${imgH} · $secLabel · 🧹 RAM limpa"
 
                 tvPanelLatency?.text = badgeDone
                 placeholder.badge?.text = badgeDone
@@ -928,6 +1065,9 @@ class QiOverlayService : Service(), QiEngine.Listener {
                     wrapper.addView(btnDownload)
                 }
                 scrollChatToBottom()
+
+                /* Dispara notificação de conclusão com prévia da foto! */
+                postVisionDoneNotification(isVideo, cleanPrompt, totalMs, bmp)
             }
         }.start()
     }

@@ -251,6 +251,19 @@ int qi_vision_generate_to_file(qi_vision_ctx_t *ctx,
     return rc;
 }
 
+typedef struct {
+    qi_vision_progress_fn user_cb;
+    void                 *user_ctx;
+} qwen3_prog_bridge_t;
+
+static int qwen3_stage1_progress_bridge(uint32_t layer, uint32_t total_layers, void *arg) {
+    qwen3_prog_bridge_t *qb = (qwen3_prog_bridge_t *)arg;
+    if (!qb || !qb->user_cb) return 0;
+    char stg[48];
+    snprintf(stg, sizeof(stg), "stage1_qwen3_%u/%u", layer + 1u, total_layers);
+    return qb->user_cb(layer, total_layers, stg, qb->user_ctx);
+}
+
 int qi_vision_generate_3stage_to_file(const char *tdb3t_path,
                                       const char *tdb3v_path,
                                       const char *tdb3vae_path,
@@ -286,13 +299,15 @@ int qi_vision_generate_3stage_to_file(const char *tdb3t_path,
     int rc = 0;
 
     if (tdb3t_path && tdb3t_path[0] != '\0') {
-        if (progress_cb && progress_cb(0u, 3u, "stage1_qwen3", progress_ctx) != 0) {
+        qwen3_prog_bridge_t qb = { progress_cb, progress_ctx };
+        if (progress_cb && progress_cb(0u, 27u, "stage1_qwen3", progress_ctx) != 0) {
             qi_vision_flush_buffers();
             return -10;
         }
-        rc = qi_qwen3_encode_oneshot(tdb3t_path, prompt ? prompt : "",
-                                     threads, req->flash_stream,
-                                     &prompt_emb, &n_txt, &enc_td, &text_ms);
+        rc = qi_qwen3_encode_oneshot_ex(tdb3t_path, prompt ? prompt : "",
+                                        threads, req->flash_stream,
+                                        progress_cb ? qwen3_stage1_progress_bridge : NULL, &qb,
+                                        &prompt_emb, &n_txt, &enc_td, &text_ms);
         /* Flush Qwen3 allocator pages BEFORE mapping the 2.5 GB DiT! */
         qi_vision_flush_buffers();
         if (rc != 0) {

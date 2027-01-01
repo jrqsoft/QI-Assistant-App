@@ -199,6 +199,51 @@ static void fp16_linear_batch(const uint16_t *W16, const float *bias,
     }
 }
 
+typedef struct {
+    const uint16_t *W16;
+    const float    *bias;
+    const float    *X;
+    uint32_t        n_tokens;
+    uint32_t        in_dim;
+    uint32_t        out_dim;
+    float          *Y;
+} fp16_lin_ctx_t;
+
+static void fp16_lin_rows_worker(uint32_t r_start, uint32_t r_end, uint32_t tid, void *arg) {
+    (void)tid;
+    const fp16_lin_ctx_t *c = (const fp16_lin_ctx_t *)arg;
+    const uint32_t in_d  = c->in_dim;
+    const uint32_t out_d = c->out_dim;
+    const uint32_t M     = c->n_tokens;
+    /* Row-outer: read each FP16 weight row ONCE from Flash/RAM, reuse across all M tokens! */
+    float *w_row = (float *)malloc((size_t)in_d * sizeof(float));
+    if (!w_row) return;
+    for (uint32_t r = r_start; r < r_end; ++r) {
+        const uint16_t *wr = c->W16 + (size_t)r * in_d;
+        for (uint32_t k = 0; k < in_d; ++k) w_row[k] = dit_f16_to_f32(wr[k]);
+        float b = c->bias ? c->bias[r] : 0.0f;
+        for (uint32_t t = 0; t < M; ++t) {
+            const float *xt = c->X + (size_t)t * in_d;
+            float acc = b;
+            for (uint32_t k = 0; k < in_d; ++k) acc += w_row[k] * xt[k];
+            c->Y[(size_t)t * out_d + r] = acc;
+        }
+    }
+    free(w_row);
+}
+
+static void fp16_linear_parallel(const uint16_t *W16, const float *bias,
+                                 const float *X, uint32_t n_tokens,
+                                 uint32_t in_dim, uint32_t out_dim,
+                                 uint32_t n_threads, float *Y) {
+    if (n_threads <= 1u || out_dim < 64u) {
+        fp16_linear_batch(W16, bias, X, n_tokens, in_dim, out_dim, Y);
+        return;
+    }
+    fp16_lin_ctx_t ctx = { W16, bias, X, n_tokens, in_dim, out_dim, Y };
+    qi_b3_parallel_for(out_dim, n_threads, fp16_lin_rows_worker, &ctx);
+}
+
 /* ============================================================================
  * 3. Timestep Sinusoidal Embedding, 4-Axis RoPE, and Bidirectional FlashAttention
  * ============================================================================ */
@@ -215,69 +260,112 @@ void qi_dit_timestep_embed(float timestep, float *out_256) {
     }
 }
 
-void qi_dit_apply_rope4d(float *q_or_k, uint32_t n_tokens, uint32_t n_heads,
-                         uint32_t head_dim, const qi_rope4d_pos_t *pos, float theta) {
-    const uint32_t axis_dim = head_dim / 4u; /* e.g. 32 dims per axis for head_dim=128 */
+static void dit_build_rope4d_table(uint32_t n_tokens, uint32_t head_dim,
+                                   const qi_rope4d_pos_t *pos, float theta,
+                                   float *cos_tab, float *sin_tab) {
+    const uint32_t axis_dim  = head_dim / 4u;
     const uint32_t half_axis = axis_dim / 2u;
+    const uint32_t half_hd   = head_dim / 2u;
     const float log_theta = logf(theta > 1.0f ? theta : 10000.0f);
+
+    float inv_freq[64];
+    for (uint32_t i = 0; i < half_axis && i < 64u; ++i) {
+        inv_freq[i] = expf(-log_theta * (2.0f * (float)i) / (float)axis_dim);
+    }
 
     for (uint32_t tok = 0; tok < n_tokens; ++tok) {
         int32_t coords[4] = { pos[tok].t, pos[tok].h, pos[tok].w, pos[tok].l };
-        for (uint32_t h = 0; h < n_heads; ++h) {
-            float *vec = q_or_k + ((size_t)tok * n_heads + h) * head_dim;
-            for (uint32_t ax = 0; ax < 4u; ++ax) {
-                float p = (float)coords[ax];
-                if (p == 0.0f) continue;
-                float *v = vec + ax * axis_dim;
+        float *ct = cos_tab + (size_t)tok * half_hd;
+        float *st = sin_tab + (size_t)tok * half_hd;
+        for (uint32_t ax = 0; ax < 4u; ++ax) {
+            float p = (float)coords[ax];
+            float *ca = ct + ax * half_axis;
+            float *sa = st + ax * half_axis;
+            if (p == 0.0f) {
+                for (uint32_t i = 0; i < half_axis; ++i) { ca[i] = 1.0f; sa[i] = 0.0f; }
+            } else {
                 for (uint32_t i = 0; i < half_axis; ++i) {
-                    float inv_freq = expf(-log_theta * (2.0f * (float)i) / (float)axis_dim);
-                    float ang = p * inv_freq;
-                    float c = cosf(ang);
-                    float s = sinf(ang);
-                    float v0 = v[2u * i];
-                    float v1 = v[2u * i + 1u];
-                    v[2u * i]      = v0 * c - v1 * s;
-                    v[2u * i + 1u] = v0 * s + v1 * c;
+                    float ang = p * inv_freq[i];
+                    ca[i] = cosf(ang);
+                    sa[i] = sinf(ang);
                 }
             }
         }
     }
 }
 
+static void dit_apply_rope4d_table(float *q_or_k, uint32_t n_tokens, uint32_t n_heads,
+                                   uint32_t head_dim, const float *cos_tab, const float *sin_tab) {
+    const uint32_t half_hd = head_dim / 2u;
+    for (uint32_t tok = 0; tok < n_tokens; ++tok) {
+        const float *ct = cos_tab + (size_t)tok * half_hd;
+        const float *st = sin_tab + (size_t)tok * half_hd;
+        for (uint32_t h = 0; h < n_heads; ++h) {
+            float *v = q_or_k + ((size_t)tok * n_heads + h) * head_dim;
+            for (uint32_t i = 0; i < half_hd; ++i) {
+                float c = ct[i], s = st[i];
+                float v0 = v[2u * i];
+                float v1 = v[2u * i + 1u];
+                v[2u * i]      = v0 * c - v1 * s;
+                v[2u * i + 1u] = v0 * s + v1 * c;
+            }
+        }
+    }
+}
+
+void qi_dit_apply_rope4d(float *q_or_k, uint32_t n_tokens, uint32_t n_heads,
+                         uint32_t head_dim, const qi_rope4d_pos_t *pos, float theta) {
+    const uint32_t half_hd = head_dim / 2u;
+    float *ct = (float *)malloc((size_t)n_tokens * half_hd * sizeof(float));
+    float *st = (float *)malloc((size_t)n_tokens * half_hd * sizeof(float));
+    if (!ct || !st) { free(ct); free(st); return; }
+    dit_build_rope4d_table(n_tokens, head_dim, pos, theta, ct, st);
+    dit_apply_rope4d_table(q_or_k, n_tokens, n_heads, head_dim, ct, st);
+    free(ct);
+    free(st);
+}
+
 /*
- * Bidirectional Tiled FlashAttention (Online Softmax, O(TILE_KV) scratch RAM!):
- * Computes O = softmax(Q @ K^T / sqrt(head_dim)) @ V without ever allocating
- * an N x N attention matrix — critical for 1024..4096 image/video tokens on Android.
+ * Bidirectional Tiled FlashAttention (Online Softmax, O(TILE_KV) scratch RAM, Multithreaded!):
+ * Splits attention heads across all worker cores with zero contention!
  */
 #define QI_ATTN_TILE_KV 64u
 
-void qi_dit_tiled_attention(const float *Q, const float *K, const float *V,
-                            uint32_t n_tokens, uint32_t n_heads, uint32_t head_dim,
-                            float *O) {
-    const float scale = 1.0f / sqrtf((float)head_dim);
-    const size_t row_stride = (size_t)n_heads * head_dim;
+typedef struct {
+    const float *Q, *K, *V;
+    uint32_t     n_tokens, n_heads, head_dim;
+    float       *O;
+} dit_attn_ctx_t;
+
+static void dit_attn_heads_worker(uint32_t h_start, uint32_t h_end, uint32_t tid, void *arg) {
+    (void)tid;
+    const dit_attn_ctx_t *c = (const dit_attn_ctx_t *)arg;
+    const uint32_t N  = c->n_tokens;
+    const uint32_t HD = c->head_dim;
+    const float scale = 1.0f / sqrtf((float)HD);
+    const size_t row_stride = (size_t)c->n_heads * HD;
     float scores[QI_ATTN_TILE_KV];
 
-    for (uint32_t h = 0; h < n_heads; ++h) {
-        const size_t h_off = (size_t)h * head_dim;
-        for (uint32_t qi = 0; qi < n_tokens; ++qi) {
-            const float *q = Q + (size_t)qi * row_stride + h_off;
-            float *o = O + (size_t)qi * row_stride + h_off;
-            memset(o, 0, (size_t)head_dim * sizeof(float));
+    for (uint32_t h = h_start; h < h_end; ++h) {
+        const size_t h_off = (size_t)h * HD;
+        for (uint32_t qi = 0; qi < N; ++qi) {
+            const float *q = c->Q + (size_t)qi * row_stride + h_off;
+            float *o = c->O + (size_t)qi * row_stride + h_off;
+            memset(o, 0, (size_t)HD * sizeof(float));
 
             float m_i = -1e30f;
             float l_i = 0.0f;
 
-            for (uint32_t k0 = 0; k0 < n_tokens; k0 += QI_ATTN_TILE_KV) {
+            for (uint32_t k0 = 0; k0 < N; k0 += QI_ATTN_TILE_KV) {
                 uint32_t k_end = k0 + QI_ATTN_TILE_KV;
-                if (k_end > n_tokens) k_end = n_tokens;
+                if (k_end > N) k_end = N;
                 uint32_t tile_n = k_end - k0;
 
                 float tile_max = -1e30f;
                 for (uint32_t j = 0; j < tile_n; ++j) {
-                    const float *k = K + (size_t)(k0 + j) * row_stride + h_off;
+                    const float *k = c->K + (size_t)(k0 + j) * row_stride + h_off;
                     float dot = 0.0f;
-                    for (uint32_t d = 0; d < head_dim; ++d) dot += q[d] * k[d];
+                    for (uint32_t d = 0; d < HD; ++d) dot += q[d] * k[d];
                     float s = dot * scale;
                     scores[j] = s;
                     if (s > tile_max) tile_max = s;
@@ -286,23 +374,36 @@ void qi_dit_tiled_attention(const float *Q, const float *K, const float *V,
                 float m_new = (tile_max > m_i) ? tile_max : m_i;
                 float alpha = expf(m_i - m_new);
                 if (l_i > 0.0f) {
-                    for (uint32_t d = 0; d < head_dim; ++d) o[d] *= alpha;
+                    for (uint32_t d = 0; d < HD; ++d) o[d] *= alpha;
                     l_i *= alpha;
                 }
 
                 for (uint32_t j = 0; j < tile_n; ++j) {
                     float p = expf(scores[j] - m_new);
                     l_i += p;
-                    const float *v = V + (size_t)(k0 + j) * row_stride + h_off;
-                    for (uint32_t d = 0; d < head_dim; ++d) o[d] += p * v[d];
+                    const float *v = c->V + (size_t)(k0 + j) * row_stride + h_off;
+                    for (uint32_t d = 0; d < HD; ++d) o[d] += p * v[d];
                 }
                 m_i = m_new;
             }
 
             float inv_l = (l_i > 1e-12f) ? (1.0f / l_i) : 0.0f;
-            for (uint32_t d = 0; d < head_dim; ++d) o[d] *= inv_l;
+            for (uint32_t d = 0; d < HD; ++d) o[d] *= inv_l;
         }
     }
+}
+
+static void dit_tiled_attention_mt(const float *Q, const float *K, const float *V,
+                                   uint32_t n_tokens, uint32_t n_heads, uint32_t head_dim,
+                                   uint32_t n_threads, float *O) {
+    dit_attn_ctx_t ctx = { Q, K, V, n_tokens, n_heads, head_dim, O };
+    qi_b3_parallel_for(n_heads, n_threads, dit_attn_heads_worker, &ctx);
+}
+
+void qi_dit_tiled_attention(const float *Q, const float *K, const float *V,
+                            uint32_t n_tokens, uint32_t n_heads, uint32_t head_dim,
+                            float *O) {
+    dit_tiled_attention_mt(Q, K, V, n_tokens, n_heads, head_dim, 1u, O);
 }
 
 /*
@@ -903,6 +1004,229 @@ static void evict_flash_pages(const qi_dit_model_t *m, size_t start, size_t len)
     }
 }
 
+typedef struct {
+    float   *joint;
+    float   *norm_buf;
+    float   *qkv_buf;
+    float   *Q_buf;
+    float   *K_buf;
+    float   *V_buf;
+    float   *attn_out;
+    float   *proj_out;
+    float   *mlp_gate;
+    float   *mlp_up;
+    float   *t_vec;
+    float   *t_mid;
+    float   *mod_txt;
+    float   *mod_img;
+    float   *mod_sgl;
+    float   *mod_fin;
+    int16_t *lut_sc;
+} dit_scratch_t;
+
+static int dit_scratch_alloc(dit_scratch_t *s, uint32_t n_all, uint32_t D, uint32_t M) {
+    memset(s, 0, sizeof(*s));
+    const uint32_t max_in = (M > D) ? M : D;
+    const size_t lut_stride = (size_t)(max_in / 4u) * 16u;
+
+    s->joint    = (float *)malloc((size_t)n_all * D * sizeof(float));
+    s->norm_buf = (float *)malloc((size_t)n_all * D * sizeof(float));
+    s->qkv_buf  = (float *)malloc((size_t)n_all * (3u * D) * sizeof(float));
+    s->Q_buf    = (float *)malloc((size_t)n_all * D * sizeof(float));
+    s->K_buf    = (float *)malloc((size_t)n_all * D * sizeof(float));
+    s->V_buf    = (float *)malloc((size_t)n_all * D * sizeof(float));
+    s->attn_out = (float *)malloc((size_t)n_all * D * sizeof(float));
+    s->proj_out = (float *)malloc((size_t)n_all * D * sizeof(float));
+    s->mlp_gate = (float *)malloc((size_t)n_all * M * sizeof(float));
+    s->mlp_up   = (float *)malloc((size_t)n_all * M * sizeof(float));
+    s->t_vec    = (float *)malloc((size_t)D * sizeof(float));
+    s->t_mid    = (float *)malloc((size_t)D * sizeof(float));
+    s->mod_txt  = (float *)malloc((size_t)(6u * D) * sizeof(float));
+    s->mod_img  = (float *)malloc((size_t)(6u * D) * sizeof(float));
+    s->mod_sgl  = (float *)malloc((size_t)(3u * D) * sizeof(float));
+    s->mod_fin  = (float *)malloc((size_t)(2u * D) * sizeof(float));
+    s->lut_sc   = (int16_t *)malloc((size_t)n_all * lut_stride * sizeof(int16_t));
+
+    if (!s->joint || !s->norm_buf || !s->qkv_buf || !s->Q_buf || !s->K_buf || !s->V_buf ||
+        !s->attn_out || !s->proj_out || !s->mlp_gate || !s->mlp_up || !s->t_vec || !s->t_mid ||
+        !s->mod_txt || !s->mod_img || !s->mod_sgl || !s->mod_fin || !s->lut_sc) {
+        free(s->joint); free(s->norm_buf); free(s->qkv_buf); free(s->Q_buf); free(s->K_buf); free(s->V_buf);
+        free(s->attn_out); free(s->proj_out); free(s->mlp_gate); free(s->mlp_up); free(s->t_vec); free(s->t_mid);
+        free(s->mod_txt); free(s->mod_img); free(s->mod_sgl); free(s->mod_fin); free(s->lut_sc);
+        memset(s, 0, sizeof(*s));
+        return -1;
+    }
+    return 0;
+}
+
+static void dit_scratch_free(dit_scratch_t *s) {
+    free(s->joint); free(s->norm_buf); free(s->qkv_buf); free(s->Q_buf); free(s->K_buf); free(s->V_buf);
+    free(s->attn_out); free(s->proj_out); free(s->mlp_gate); free(s->mlp_up); free(s->t_vec); free(s->t_mid);
+    free(s->mod_txt); free(s->mod_img); free(s->mod_sgl); free(s->mod_fin); free(s->lut_sc);
+    memset(s, 0, sizeof(*s));
+}
+
+static int dit_forward_step_cached(const qi_dit_model_t *m,
+                                   const float *img_latents,
+                                   uint32_t n_img,
+                                   const float *txt_h_preproj,
+                                   uint32_t n_txt,
+                                   const float *rope_cos,
+                                   const float *rope_sin,
+                                   float timestep,
+                                   uint32_t n_threads,
+                                   dit_scratch_t *sc,
+                                   uint32_t step_idx,
+                                   uint32_t total_steps,
+                                   qi_dit_progress_cb progress_cb,
+                                   void *progress_ctx,
+                                   float *out_v_pred) {
+    const qi_dit_header_t *h = &m->hdr;
+    const uint32_t D  = h->dim;
+    const uint32_t M  = h->mlp_dim;
+    const uint32_t HD = h->head_dim;
+    const uint32_t NH = h->n_heads;
+    const uint32_t PD = qi_dit_patch_dim(h);
+    const uint32_t n_all = n_txt + n_img;
+    const uint32_t total_blocks = h->n_double_blocks + h->n_single_blocks;
+
+    /* 1. Timestep embedding MLP: sin(t*1000) -> 256 -> D -> SiLU -> D */
+    float t_sin[256];
+    qi_dit_timestep_embed(timestep, t_sin);
+    fp32_linear_batch(m->time_w1, m->time_b1, t_sin, 1u, 256u, D, sc->t_mid);
+    for (uint32_t i = 0; i < D; ++i) sc->t_mid[i] = silu_f(sc->t_mid[i]);
+    fp32_linear_batch(m->time_w2, m->time_b2, sc->t_mid, 1u, D, D, sc->t_vec);
+
+    /* 2. FLUX.2 shared AdaLN modulation vectors computed ONCE per step from SiLU(t_vec) */
+    for (uint32_t i = 0; i < D; ++i) sc->t_mid[i] = silu_f(sc->t_vec[i]);
+    if (h->n_double_blocks > 0u) {
+        fp16_linear_parallel(m->double_mod_txt_w, NULL, sc->t_mid, 1u, D, 6u * D, n_threads, sc->mod_txt);
+        fp16_linear_parallel(m->double_mod_img_w, NULL, sc->t_mid, 1u, D, 6u * D, n_threads, sc->mod_img);
+    }
+    if (h->n_single_blocks > 0u) {
+        fp16_linear_parallel(m->single_mod_w, NULL, sc->t_mid, 1u, D, 3u * D, n_threads, sc->mod_sgl);
+    }
+    fp16_linear_parallel(m->final_mod_w, NULL, sc->t_mid, 1u, D, 2u * D, n_threads, sc->mod_fin);
+    evict_flash_pages(m, m->global_mod_start, m->global_mod_len);
+
+    /* 3. Copy pre-projected text tokens & project image/video latents into `joint = [txt | img]` */
+    float *txt_h = sc->joint;
+    float *img_h = sc->joint + (size_t)n_txt * D;
+    memcpy(txt_h, txt_h_preproj, (size_t)n_txt * D * sizeof(float));
+    fp32_linear_batch(m->img_in_w, m->img_in_b, img_latents, n_img, PD, D, img_h);
+
+    /* 4. Double-stream MMDiT Blocks (separate Text/Image Base-3 weights + Joint Attention) */
+    char stg[64];
+    for (uint32_t l = 0; l < h->n_double_blocks; ++l) {
+        if (progress_cb) {
+            snprintf(stg, sizeof(stg), "stage2_s%u/%u_b%u/%u",
+                     step_idx + 1u, total_steps, l + 1u, total_blocks);
+            if (progress_cb(step_idx * total_blocks + l, total_steps * total_blocks, stg, progress_ctx) != 0) {
+                return -10;
+            }
+        }
+        const qi_dit_double_block_t *blk = &m->double_blocks[l];
+
+        adaln_modulate_tokens(txt_h, n_txt, D, sc->mod_txt + 0*D, sc->mod_txt + 1*D, h->rms_eps, sc->norm_buf);
+        adaln_modulate_tokens(img_h, n_img, D, sc->mod_img + 0*D, sc->mod_img + 1*D, h->rms_eps,
+                              sc->norm_buf + (size_t)n_txt * D);
+
+        qi_b3_gemm(&blk->txt_qkv, sc->norm_buf, n_txt, NULL, sc->qkv_buf, sc->lut_sc, n_threads);
+        qi_b3_gemm(&blk->img_qkv, sc->norm_buf + (size_t)n_txt * D, n_img, NULL,
+                   sc->qkv_buf + (size_t)n_txt * (3u * D), sc->lut_sc, n_threads);
+
+        split_qkv_and_norm(sc->qkv_buf, n_txt, NH, HD, blk->txt_q_norm, blk->txt_k_norm,
+                           h->rms_eps, sc->Q_buf, sc->K_buf, sc->V_buf);
+        split_qkv_and_norm(sc->qkv_buf + (size_t)n_txt * (3u * D), n_img, NH, HD,
+                           blk->img_q_norm, blk->img_k_norm, h->rms_eps,
+                           sc->Q_buf + (size_t)n_txt * D, sc->K_buf + (size_t)n_txt * D,
+                           sc->V_buf + (size_t)n_txt * D);
+
+        dit_apply_rope4d_table(sc->Q_buf, n_all, NH, HD, rope_cos, rope_sin);
+        dit_apply_rope4d_table(sc->K_buf, n_all, NH, HD, rope_cos, rope_sin);
+
+        dit_tiled_attention_mt(sc->Q_buf, sc->K_buf, sc->V_buf, n_all, NH, HD, n_threads, sc->attn_out);
+
+        qi_b3_gemm(&blk->txt_proj, sc->attn_out, n_txt, NULL, sc->proj_out, sc->lut_sc, n_threads);
+        qi_b3_gemm(&blk->img_proj, sc->attn_out + (size_t)n_txt * D, n_img, NULL,
+                   sc->proj_out + (size_t)n_txt * D, sc->lut_sc, n_threads);
+        gated_residual_add(txt_h, sc->proj_out, sc->mod_txt + 2*D, n_txt, D);
+        gated_residual_add(img_h, sc->proj_out + (size_t)n_txt * D, sc->mod_img + 2*D, n_img, D);
+
+        adaln_modulate_tokens(txt_h, n_txt, D, sc->mod_txt + 3*D, sc->mod_txt + 4*D, h->rms_eps, sc->norm_buf);
+        qi_b3_gemm(&blk->txt_mlp_gate, sc->norm_buf, n_txt, NULL, sc->mlp_gate, sc->lut_sc, n_threads);
+        qi_b3_gemm(&blk->txt_mlp_up,   sc->norm_buf, n_txt, NULL, sc->mlp_up,   sc->lut_sc, n_threads);
+        swiglu_inplace(sc->mlp_gate, sc->mlp_up, (size_t)n_txt * M);
+        qi_b3_gemm(&blk->txt_mlp_down, sc->mlp_gate, n_txt, NULL, sc->proj_out, sc->lut_sc, n_threads);
+        gated_residual_add(txt_h, sc->proj_out, sc->mod_txt + 5*D, n_txt, D);
+
+        adaln_modulate_tokens(img_h, n_img, D, sc->mod_img + 3*D, sc->mod_img + 4*D, h->rms_eps, sc->norm_buf);
+        qi_b3_gemm(&blk->img_mlp_gate, sc->norm_buf, n_img, NULL, sc->mlp_gate, sc->lut_sc, n_threads);
+        qi_b3_gemm(&blk->img_mlp_up,   sc->norm_buf, n_img, NULL, sc->mlp_up,   sc->lut_sc, n_threads);
+        swiglu_inplace(sc->mlp_gate, sc->mlp_up, (size_t)n_img * M);
+        qi_b3_gemm(&blk->img_mlp_down, sc->mlp_gate, n_img, NULL, sc->proj_out, sc->lut_sc, n_threads);
+        gated_residual_add(img_h, sc->proj_out, sc->mod_img + 5*D, n_img, D);
+
+        evict_flash_pages(m, blk->mmap_start, blk->mmap_len);
+    }
+
+    /* 5. Single-stream DiT Blocks (unified [Text | Image/Video] Base-3 weights) */
+    const int parallel_single = ((h->flags & QI_TDB3V_FLAG_PARALLEL_SINGLE) != 0u) ? 1 : 0;
+    for (uint32_t l = 0; l < h->n_single_blocks; ++l) {
+        if (progress_cb) {
+            uint32_t b_idx = h->n_double_blocks + l;
+            snprintf(stg, sizeof(stg), "stage2_s%u/%u_b%u/%u",
+                     step_idx + 1u, total_steps, b_idx + 1u, total_blocks);
+            if (progress_cb(step_idx * total_blocks + b_idx, total_steps * total_blocks, stg, progress_ctx) != 0) {
+                return -10;
+            }
+        }
+        const qi_dit_single_block_t *blk = &m->single_blocks[l];
+
+        adaln_modulate_tokens(sc->joint, n_all, D, sc->mod_sgl + 0*D, sc->mod_sgl + 1*D, h->rms_eps, sc->norm_buf);
+        qi_b3_gemm(&blk->qkv, sc->norm_buf, n_all, NULL, sc->qkv_buf, sc->lut_sc, n_threads);
+        split_qkv_and_norm(sc->qkv_buf, n_all, NH, HD, blk->q_norm, blk->k_norm,
+                           h->rms_eps, sc->Q_buf, sc->K_buf, sc->V_buf);
+
+        dit_apply_rope4d_table(sc->Q_buf, n_all, NH, HD, rope_cos, rope_sin);
+        dit_apply_rope4d_table(sc->K_buf, n_all, NH, HD, rope_cos, rope_sin);
+        dit_tiled_attention_mt(sc->Q_buf, sc->K_buf, sc->V_buf, n_all, NH, HD, n_threads, sc->attn_out);
+
+        if (parallel_single) {
+            qi_b3_gemm(&blk->proj, sc->attn_out, n_all, NULL, sc->proj_out, sc->lut_sc, n_threads);
+
+            qi_b3_gemm(&blk->mlp_gate, sc->norm_buf, n_all, NULL, sc->mlp_gate, sc->lut_sc, n_threads);
+            qi_b3_gemm(&blk->mlp_up,   sc->norm_buf, n_all, NULL, sc->mlp_up,   sc->lut_sc, n_threads);
+            swiglu_inplace(sc->mlp_gate, sc->mlp_up, (size_t)n_all * M);
+            qi_b3_gemm(&blk->mlp_down, sc->mlp_gate, n_all, NULL, sc->attn_out, sc->lut_sc, n_threads);
+
+            const size_t tot = (size_t)n_all * D;
+            for (size_t i = 0; i < tot; ++i) sc->proj_out[i] += sc->attn_out[i];
+            gated_residual_add(sc->joint, sc->proj_out, sc->mod_sgl + 2*D, n_all, D);
+        } else {
+            qi_b3_gemm(&blk->proj, sc->attn_out, n_all, NULL, sc->proj_out, sc->lut_sc, n_threads);
+            gated_residual_add(sc->joint, sc->proj_out, sc->mod_sgl + 2*D, n_all, D);
+
+            adaln_modulate_tokens(sc->joint, n_all, D, sc->mod_sgl + 0*D, sc->mod_sgl + 1*D, h->rms_eps, sc->norm_buf);
+            qi_b3_gemm(&blk->mlp_gate, sc->norm_buf, n_all, NULL, sc->mlp_gate, sc->lut_sc, n_threads);
+            qi_b3_gemm(&blk->mlp_up,   sc->norm_buf, n_all, NULL, sc->mlp_up,   sc->lut_sc, n_threads);
+            swiglu_inplace(sc->mlp_gate, sc->mlp_up, (size_t)n_all * M);
+            qi_b3_gemm(&blk->mlp_down, sc->mlp_gate, n_all, NULL, sc->proj_out, sc->lut_sc, n_threads);
+            gated_residual_add(sc->joint, sc->proj_out, sc->mod_sgl + 2*D, n_all, D);
+        }
+
+        evict_flash_pages(m, blk->mmap_start, blk->mmap_len);
+    }
+
+    /* 6. Final adaLN + FP32 linear projection back to packed latent velocity [n_img x PD].
+     *    CRITICAL FLUX.2 SPEC: norm_out.linear outputs [scale, shift] (scale FIRST, shift SECOND)! */
+    const float *final_scale = sc->mod_fin;
+    const float *final_shift = sc->mod_fin + D;
+    adaln_modulate_tokens(img_h, n_img, D, final_shift, final_scale, h->rms_eps, sc->norm_buf);
+    fp32_linear_batch(m->final_proj_w, m->final_proj_b, sc->norm_buf, n_img, D, PD, out_v_pred);
+    return 0;
+}
+
 int qi_dit_forward_step(const qi_dit_model_t *m,
                         const float *img_latents,
                         uint32_t n_frames, uint32_t grid_h, uint32_t grid_w,
@@ -911,206 +1235,40 @@ int qi_dit_forward_step(const qi_dit_model_t *m,
                         uint32_t n_threads,
                         float *out_v_pred) {
     if (!m || !img_latents || !txt_emb || !out_v_pred) return -1;
-
     const qi_dit_header_t *h = &m->hdr;
-    const uint32_t D  = h->dim;
-    const uint32_t M  = h->mlp_dim;
-    const uint32_t HD = h->head_dim;
-    const uint32_t NH = h->n_heads;
-    const uint32_t PD = qi_dit_patch_dim(h);
     const uint32_t n_img = n_frames * grid_h * grid_w;
     const uint32_t n_all = n_txt + n_img;
 
-    /* Allocate unified scratch buffers ONCE per step */
-    const uint32_t max_in = (M > D) ? M : D;
-    const size_t lut_stride = (size_t)(max_in / 4u) * 16u;
-
-    float *joint    = (float *)malloc((size_t)n_all * D * sizeof(float));
-    float *norm_buf = (float *)malloc((size_t)n_all * D * sizeof(float));
-    float *qkv_buf  = (float *)malloc((size_t)n_all * (3u * D) * sizeof(float));
-    float *Q_buf    = (float *)malloc((size_t)n_all * D * sizeof(float));
-    float *K_buf    = (float *)malloc((size_t)n_all * D * sizeof(float));
-    float *V_buf    = (float *)malloc((size_t)n_all * D * sizeof(float));
-    float *attn_out = (float *)malloc((size_t)n_all * D * sizeof(float));
-    float *proj_out = (float *)malloc((size_t)n_all * D * sizeof(float));
-    float *mlp_gate = (float *)malloc((size_t)n_all * M * sizeof(float));
-    float *mlp_up   = (float *)malloc((size_t)n_all * M * sizeof(float));
-    float *t_vec    = (float *)malloc((size_t)D * sizeof(float));
-    float *t_mid    = (float *)malloc((size_t)D * sizeof(float));
-    float *mod_txt  = (float *)malloc((size_t)(6u * D) * sizeof(float));
-    float *mod_img  = (float *)malloc((size_t)(6u * D) * sizeof(float));
-    float *mod_sgl  = (float *)malloc((size_t)(3u * D) * sizeof(float));
-    float *mod_fin  = (float *)malloc((size_t)(2u * D) * sizeof(float));
-    int16_t *lut_sc = (int16_t *)malloc((size_t)n_all * lut_stride * sizeof(int16_t));
     qi_rope4d_pos_t *pos = (qi_rope4d_pos_t *)malloc((size_t)n_all * sizeof(*pos));
-
-    if (!joint || !norm_buf || !qkv_buf || !Q_buf || !K_buf || !V_buf ||
-        !attn_out || !proj_out || !mlp_gate || !mlp_up || !t_vec || !t_mid ||
-        !mod_txt || !mod_img || !mod_sgl || !mod_fin || !lut_sc || !pos) {
-        free(joint); free(norm_buf); free(qkv_buf); free(Q_buf); free(K_buf); free(V_buf);
-        free(attn_out); free(proj_out); free(mlp_gate); free(mlp_up); free(t_vec); free(t_mid);
-        free(mod_txt); free(mod_img); free(mod_sgl); free(mod_fin); free(lut_sc); free(pos);
+    float *rope_cos = (float *)malloc((size_t)n_all * (h->head_dim / 2u) * sizeof(float));
+    float *rope_sin = (float *)malloc((size_t)n_all * (h->head_dim / 2u) * sizeof(float));
+    float *txt_h0   = (float *)malloc((size_t)n_txt * h->dim * sizeof(float));
+    dit_scratch_t sc;
+    if (!pos || !rope_cos || !rope_sin || !txt_h0 || dit_scratch_alloc(&sc, n_all, h->dim, h->mlp_dim) != 0) {
+        free(pos); free(rope_cos); free(rope_sin); free(txt_h0);
         return -2;
     }
 
-    /* 1. Build 4-Axis RoPE coordinates: [Text tokens (0,0,0,L), Image/Video tokens (T,H,W,0)] */
-    for (uint32_t i = 0; i < n_txt; ++i) {
-        pos[i].t = 0; pos[i].h = 0; pos[i].w = 0; pos[i].l = (int32_t)i;
-    }
+    for (uint32_t i = 0; i < n_txt; ++i) { pos[i].t = 0; pos[i].h = 0; pos[i].w = 0; pos[i].l = (int32_t)i; }
     uint32_t idx = n_txt;
     for (uint32_t f = 0; f < n_frames; ++f) {
         for (uint32_t y = 0; y < grid_h; ++y) {
             for (uint32_t x = 0; x < grid_w; ++x) {
-                pos[idx].t = (int32_t)f;
-                pos[idx].h = (int32_t)y;
-                pos[idx].w = (int32_t)x;
-                pos[idx].l = 0;
+                pos[idx].t = (int32_t)f; pos[idx].h = (int32_t)y; pos[idx].w = (int32_t)x; pos[idx].l = 0;
                 idx++;
             }
         }
     }
+    dit_build_rope4d_table(n_all, h->head_dim, pos, h->rope_theta, rope_cos, rope_sin);
+    fp16_linear_parallel(m->txt_in_w, m->txt_in_b, txt_emb, n_txt, h->text_dim, h->dim, n_threads, txt_h0);
 
-    /* 2. Timestep embedding MLP: sin(t*1000) -> 256 -> D -> SiLU -> D */
-    float t_sin[256];
-    qi_dit_timestep_embed(timestep, t_sin);
-    fp32_linear_batch(m->time_w1, m->time_b1, t_sin, 1u, 256u, D, t_mid);
-    for (uint32_t i = 0; i < D; ++i) t_mid[i] = silu_f(t_mid[i]);
-    fp32_linear_batch(m->time_w2, m->time_b2, t_mid, 1u, D, D, t_vec);
+    int rc = dit_forward_step_cached(m, img_latents, n_img, txt_h0, n_txt,
+                                     rope_cos, rope_sin, timestep, n_threads,
+                                     &sc, 0u, 1u, NULL, NULL, out_v_pred);
 
-    /* 2b. FLUX.2 shared AdaLN modulation vectors computed ONCE per step from SiLU(t_vec) */
-    for (uint32_t i = 0; i < D; ++i) t_mid[i] = silu_f(t_vec[i]);
-    if (h->n_double_blocks > 0u) {
-        fp16_linear_batch(m->double_mod_txt_w, NULL, t_mid, 1u, D, 6u * D, mod_txt);
-        fp16_linear_batch(m->double_mod_img_w, NULL, t_mid, 1u, D, 6u * D, mod_img);
-    }
-    if (h->n_single_blocks > 0u) {
-        fp16_linear_batch(m->single_mod_w, NULL, t_mid, 1u, D, 3u * D, mod_sgl);
-    }
-    fp16_linear_batch(m->final_mod_w, NULL, t_mid, 1u, D, 2u * D, mod_fin);
-
-    /* 3. Project text & image/video latents into unified sequence `joint = [txt | img]` */
-    float *txt_h = joint;
-    float *img_h = joint + (size_t)n_txt * D;
-    fp16_linear_batch(m->txt_in_w, m->txt_in_b, txt_emb, n_txt, h->text_dim, D, txt_h);
-    fp32_linear_batch(m->img_in_w, m->img_in_b, img_latents, n_img, PD, D, img_h);
-
-    /* Immediately evict FP16 txt_in & global modulation matrices from OS page cache! */
-    evict_flash_pages(m, m->global_mod_start, m->global_mod_len);
-
-    /* 4. Double-stream MMDiT Blocks (separate Text/Image Base-3 weights + Joint Attention) */
-    for (uint32_t l = 0; l < h->n_double_blocks; ++l) {
-        const qi_dit_double_block_t *blk = &m->double_blocks[l];
-
-        /* Pre-attention adaLN modulation */
-        adaln_modulate_tokens(txt_h, n_txt, D, mod_txt + 0*D, mod_txt + 1*D, h->rms_eps, norm_buf);
-        adaln_modulate_tokens(img_h, n_img, D, mod_img + 0*D, mod_img + 1*D, h->rms_eps,
-                              norm_buf + (size_t)n_txt * D);
-
-        /* QKV via Base-3 Tiled GEMM (ZERO MUL!) */
-        qi_b3_gemm(&blk->txt_qkv, norm_buf, n_txt, NULL, qkv_buf, lut_sc, n_threads);
-        qi_b3_gemm(&blk->img_qkv, norm_buf + (size_t)n_txt * D, n_img, NULL,
-                   qkv_buf + (size_t)n_txt * (3u * D), lut_sc, n_threads);
-
-        /* Split + QK-Norm */
-        split_qkv_and_norm(qkv_buf, n_txt, NH, HD, blk->txt_q_norm, blk->txt_k_norm,
-                           h->rms_eps, Q_buf, K_buf, V_buf);
-        split_qkv_and_norm(qkv_buf + (size_t)n_txt * (3u * D), n_img, NH, HD,
-                           blk->img_q_norm, blk->img_k_norm, h->rms_eps,
-                           Q_buf + (size_t)n_txt * D, K_buf + (size_t)n_txt * D,
-                           V_buf + (size_t)n_txt * D);
-
-        /* 4-Axis RoPE across joint [Text | Image/Video] sequence */
-        qi_dit_apply_rope4d(Q_buf, n_all, NH, HD, pos, h->rope_theta);
-        qi_dit_apply_rope4d(K_buf, n_all, NH, HD, pos, h->rope_theta);
-
-        /* Bidirectional Tiled FlashAttention over unified [Text | Image/Video] stream */
-        qi_dit_tiled_attention(Q_buf, K_buf, V_buf, n_all, NH, HD, attn_out);
-
-        /* Output projections via Base-3 GEMM + gated residual */
-        qi_b3_gemm(&blk->txt_proj, attn_out, n_txt, NULL, proj_out, lut_sc, n_threads);
-        qi_b3_gemm(&blk->img_proj, attn_out + (size_t)n_txt * D, n_img, NULL,
-                   proj_out + (size_t)n_txt * D, lut_sc, n_threads);
-        gated_residual_add(txt_h, proj_out, mod_txt + 2*D, n_txt, D);
-        gated_residual_add(img_h, proj_out + (size_t)n_txt * D, mod_img + 2*D, n_img, D);
-
-        /* SwiGLU FFN for Text stream via Base-3 GEMM */
-        adaln_modulate_tokens(txt_h, n_txt, D, mod_txt + 3*D, mod_txt + 4*D, h->rms_eps, norm_buf);
-        qi_b3_gemm(&blk->txt_mlp_gate, norm_buf, n_txt, NULL, mlp_gate, lut_sc, n_threads);
-        qi_b3_gemm(&blk->txt_mlp_up,   norm_buf, n_txt, NULL, mlp_up,   lut_sc, n_threads);
-        swiglu_inplace(mlp_gate, mlp_up, (size_t)n_txt * M);
-        qi_b3_gemm(&blk->txt_mlp_down, mlp_gate, n_txt, NULL, proj_out, lut_sc, n_threads);
-        gated_residual_add(txt_h, proj_out, mod_txt + 5*D, n_txt, D);
-
-        /* SwiGLU FFN for Image/Video stream via Base-3 GEMM */
-        adaln_modulate_tokens(img_h, n_img, D, mod_img + 3*D, mod_img + 4*D, h->rms_eps, norm_buf);
-        qi_b3_gemm(&blk->img_mlp_gate, norm_buf, n_img, NULL, mlp_gate, lut_sc, n_threads);
-        qi_b3_gemm(&blk->img_mlp_up,   norm_buf, n_img, NULL, mlp_up,   lut_sc, n_threads);
-        swiglu_inplace(mlp_gate, mlp_up, (size_t)n_img * M);
-        qi_b3_gemm(&blk->img_mlp_down, mlp_gate, n_img, NULL, proj_out, lut_sc, n_threads);
-        gated_residual_add(img_h, proj_out, mod_img + 5*D, n_img, D);
-
-        evict_flash_pages(m, blk->mmap_start, blk->mmap_len);
-    }
-
-    /* 5. Single-stream DiT Blocks (unified [Text | Image/Video] Base-3 weights) */
-    const int parallel_single = ((h->flags & QI_TDB3V_FLAG_PARALLEL_SINGLE) != 0u) ? 1 : 0;
-    for (uint32_t l = 0; l < h->n_single_blocks; ++l) {
-        const qi_dit_single_block_t *blk = &m->single_blocks[l];
-
-        adaln_modulate_tokens(joint, n_all, D, mod_sgl + 0*D, mod_sgl + 1*D, h->rms_eps, norm_buf);
-        qi_b3_gemm(&blk->qkv, norm_buf, n_all, NULL, qkv_buf, lut_sc, n_threads);
-        split_qkv_and_norm(qkv_buf, n_all, NH, HD, blk->q_norm, blk->k_norm,
-                           h->rms_eps, Q_buf, K_buf, V_buf);
-
-        qi_dit_apply_rope4d(Q_buf, n_all, NH, HD, pos, h->rope_theta);
-        qi_dit_apply_rope4d(K_buf, n_all, NH, HD, pos, h->rope_theta);
-        qi_dit_tiled_attention(Q_buf, K_buf, V_buf, n_all, NH, HD, attn_out);
-
-        if (parallel_single) {
-            /*
-             * Exact FLUX.2 parallel single-stream block:
-             *   proj_out = W_out[:, 0:D] @ attn_out + W_out[:, D:D+M] @ SwiGLU(norm_buf)
-             *   joint   += single_gate * proj_out
-             */
-            qi_b3_gemm(&blk->proj, attn_out, n_all, NULL, proj_out, lut_sc, n_threads);
-
-            qi_b3_gemm(&blk->mlp_gate, norm_buf, n_all, NULL, mlp_gate, lut_sc, n_threads);
-            qi_b3_gemm(&blk->mlp_up,   norm_buf, n_all, NULL, mlp_up,   lut_sc, n_threads);
-            swiglu_inplace(mlp_gate, mlp_up, (size_t)n_all * M);
-            /* Reuse attn_out buffer for mlp_down output (0 extra RAM!) */
-            qi_b3_gemm(&blk->mlp_down, mlp_gate, n_all, NULL, attn_out, lut_sc, n_threads);
-
-            const size_t tot = (size_t)n_all * D;
-            for (size_t i = 0; i < tot; ++i) proj_out[i] += attn_out[i];
-            gated_residual_add(joint, proj_out, mod_sgl + 2*D, n_all, D);
-        } else {
-            qi_b3_gemm(&blk->proj, attn_out, n_all, NULL, proj_out, lut_sc, n_threads);
-            gated_residual_add(joint, proj_out, mod_sgl + 2*D, n_all, D);
-
-            adaln_modulate_tokens(joint, n_all, D, mod_sgl + 0*D, mod_sgl + 1*D, h->rms_eps, norm_buf);
-            qi_b3_gemm(&blk->mlp_gate, norm_buf, n_all, NULL, mlp_gate, lut_sc, n_threads);
-            qi_b3_gemm(&blk->mlp_up,   norm_buf, n_all, NULL, mlp_up,   lut_sc, n_threads);
-            swiglu_inplace(mlp_gate, mlp_up, (size_t)n_all * M);
-            qi_b3_gemm(&blk->mlp_down, mlp_gate, n_all, NULL, proj_out, lut_sc, n_threads);
-            gated_residual_add(joint, proj_out, mod_sgl + 2*D, n_all, D);
-        }
-
-        evict_flash_pages(m, blk->mmap_start, blk->mmap_len);
-    }
-
-    /*
-     * 6. Final adaLN + FP32 linear projection back to packed latent velocity [n_img x PD].
-     * CRITICAL FLUX.2 SPEC: norm_out.linear outputs [scale, shift] (scale FIRST, shift SECOND)!
-     */
-    const float *final_scale = mod_fin;
-    const float *final_shift = mod_fin + D;
-    adaln_modulate_tokens(img_h, n_img, D, final_shift, final_scale, h->rms_eps, norm_buf);
-    fp32_linear_batch(m->final_proj_w, m->final_proj_b, norm_buf, n_img, D, PD, out_v_pred);
-
-    free(joint); free(norm_buf); free(qkv_buf); free(Q_buf); free(K_buf); free(V_buf);
-    free(attn_out); free(proj_out); free(mlp_gate); free(mlp_up); free(t_vec); free(t_mid);
-    free(mod_txt); free(mod_img); free(mod_sgl); free(mod_fin); free(lut_sc); free(pos);
-    return 0;
+    dit_scratch_free(&sc);
+    free(pos); free(rope_cos); free(rope_sin); free(txt_h0);
+    return rc;
 }
 
 int qi_dit_denoise(const qi_dit_model_t *m,
@@ -1125,23 +1283,46 @@ int qi_dit_denoise(const qi_dit_model_t *m,
         return -2;
     }
 
+    const qi_dit_header_t *h = &m->hdr;
     const uint32_t n_frames = (params->n_frames > 0u) ? params->n_frames : 1u;
-    const uint32_t steps    = (params->steps > 0u) ? params->steps : m->hdr.default_steps;
+    const uint32_t steps    = (params->steps > 0u) ? params->steps : h->default_steps;
     const uint32_t threads  = (params->n_threads > 0u) ? params->n_threads : 4u;
-    const uint32_t grid_h   = (params->height / 8u) / m->hdr.patch_size;
-    const uint32_t grid_w   = (params->width  / 8u) / m->hdr.patch_size;
+    const uint32_t grid_h   = (params->height / 8u) / h->patch_size;
+    const uint32_t grid_w   = (params->width  / 8u) / h->patch_size;
     const uint32_t n_img    = n_frames * grid_h * grid_w;
-    const uint32_t PD       = qi_dit_patch_dim(&m->hdr);
+    const uint32_t n_all    = n_txt + n_img;
+    const uint32_t PD       = qi_dit_patch_dim(h);
     const size_t   n_elems  = (size_t)n_img * PD;
 
-    float *sigmas = (float *)malloc((size_t)(steps + 1u) * sizeof(float));
-    float *v_pred = (float *)malloc(n_elems * sizeof(float));
-    if (!sigmas || !v_pred) {
-        free(sigmas); free(v_pred);
+    float *sigmas   = (float *)malloc((size_t)(steps + 1u) * sizeof(float));
+    float *v_pred   = (float *)malloc(n_elems * sizeof(float));
+    float *txt_h0   = (float *)malloc((size_t)n_txt * h->dim * sizeof(float));
+    float *rope_cos = (float *)malloc((size_t)n_all * (h->head_dim / 2u) * sizeof(float));
+    float *rope_sin = (float *)malloc((size_t)n_all * (h->head_dim / 2u) * sizeof(float));
+    qi_rope4d_pos_t *pos = (qi_rope4d_pos_t *)malloc((size_t)n_all * sizeof(*pos));
+    dit_scratch_t sc;
+
+    if (!sigmas || !v_pred || !txt_h0 || !rope_cos || !rope_sin || !pos ||
+        dit_scratch_alloc(&sc, n_all, h->dim, h->mlp_dim) != 0) {
+        free(sigmas); free(v_pred); free(txt_h0); free(rope_cos); free(rope_sin); free(pos);
         return -3;
     }
 
-    qi_dit_build_sigmas(steps, grid_h * grid_w, m->hdr.flow_shift, sigmas);
+    qi_dit_build_sigmas(steps, grid_h * grid_w, h->flow_shift, sigmas);
+
+    /* Build 4-Axis RoPE table ONCE for all denoising steps! */
+    for (uint32_t i = 0; i < n_txt; ++i) { pos[i].t = 0; pos[i].h = 0; pos[i].w = 0; pos[i].l = (int32_t)i; }
+    uint32_t idx = n_txt;
+    for (uint32_t f = 0; f < n_frames; ++f) {
+        for (uint32_t y = 0; y < grid_h; ++y) {
+            for (uint32_t x = 0; x < grid_w; ++x) {
+                pos[idx].t = (int32_t)f; pos[idx].h = (int32_t)y; pos[idx].w = (int32_t)x; pos[idx].l = 0;
+                idx++;
+            }
+        }
+    }
+    dit_build_rope4d_table(n_all, h->head_dim, pos, h->rope_theta, rope_cos, rope_sin);
+    free(pos);
 
     /* Initialize pure Gaussian noise latents from deterministic seed */
     qi_rng_t rng;
@@ -1155,19 +1336,18 @@ int qi_dit_denoise(const qi_dit_model_t *m,
     double t0 = qi_now_ms();
     int rc = 0;
 
+    /* Pre-project text prompt embeddings ONCE across all threads (4x less FP16 work!) */
+    fp16_linear_parallel(m_run.txt_in_w, m_run.txt_in_b, txt_emb, n_txt, h->text_dim, h->dim, threads, txt_h0);
+    evict_flash_pages(&m_run, m_run.global_mod_start, m_run.global_mod_len);
+
     for (uint32_t s = 0; s < steps; ++s) {
-        if (params->progress_cb) {
-            if (params->progress_cb(s, steps, "dit_step", params->progress_ctx) != 0) {
-                rc = -10; /* Cancelled by caller */
-                break;
-            }
-        }
         float sigma      = sigmas[s];
         float sigma_next = sigmas[s + 1u];
         float dt         = sigma_next - sigma; /* Negative: integrates from noise (1.0) -> clean (0.0) */
 
-        rc = qi_dit_forward_step(&m_run, out_latents, n_frames, grid_h, grid_w,
-                                 txt_emb, n_txt, sigma, threads, v_pred);
+        rc = dit_forward_step_cached(&m_run, out_latents, n_img, txt_h0, n_txt,
+                                     rope_cos, rope_sin, sigma, threads, &sc,
+                                     s, steps, params->progress_cb, params->progress_ctx, v_pred);
         if (rc != 0) break;
 
         for (size_t i = 0; i < n_elems; ++i) {
@@ -1182,7 +1362,11 @@ int qi_dit_denoise(const qi_dit_model_t *m,
     double t1 = qi_now_ms();
     if (out_total_ms) *out_total_ms = t1 - t0;
 
+    dit_scratch_free(&sc);
     free(sigmas);
     free(v_pred);
+    free(txt_h0);
+    free(rope_cos);
+    free(rope_sin);
     return rc;
 }

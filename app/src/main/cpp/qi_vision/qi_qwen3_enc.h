@@ -102,11 +102,24 @@ void qi_qwen3_enc_close(qi_qwen3_enc_t *enc);
 int qi_qwen3_enc_create_preset(const char *path, const char *preset,
                                qi_b3_fmt_t fmt, uint64_t seed);
 
+/* Progress/cancel callback during Qwen3 prefill (return non-zero to cancel) */
+typedef int (*qi_qwen3_progress_fn)(uint32_t layer, uint32_t total_layers, void *ctx);
+
 /*
  * Encode a UTF-8 prompt string into concatenated hidden states
  * `out_emb[seq_len x (n_extract_layers * hidden_size)]` (caller allocates or use helper).
  * Returns 0 on success and sets `*out_seq_len` and `*out_text_dim`.
  */
+int qi_qwen3_enc_encode_ex(const qi_qwen3_enc_t *enc,
+                           const char *prompt,
+                           uint32_t n_threads,
+                           int flash_stream,
+                           qi_qwen3_progress_fn progress_cb,
+                           void *progress_ctx,
+                           float **out_emb,
+                           uint32_t *out_seq_len,
+                           uint32_t *out_text_dim);
+
 int qi_qwen3_enc_encode(const qi_qwen3_enc_t *enc,
                         const char *prompt,
                         uint32_t n_threads,
@@ -119,6 +132,17 @@ int qi_qwen3_enc_encode(const qi_qwen3_enc_t *enc,
  * One-shot Stage-1 helper: opens `.tdb3t` -> encodes prompt -> IMMEDIATELY evicts & closes
  * `.tdb3t` (0 B of Qwen3 left in RAM!) -> returns malloc'd `[seq_len x text_dim]` buffer.
  */
+int qi_qwen3_encode_oneshot_ex(const char *tdb3t_path,
+                               const char *prompt,
+                               uint32_t n_threads,
+                               int flash_stream,
+                               qi_qwen3_progress_fn progress_cb,
+                               void *progress_ctx,
+                               float **out_emb,
+                               uint32_t *out_seq_len,
+                               uint32_t *out_text_dim,
+                               double *out_ms);
+
 int qi_qwen3_encode_oneshot(const char *tdb3t_path,
                             const char *prompt,
                             uint32_t n_threads,

@@ -148,6 +148,11 @@ void qi_b3_gemm(const qi_b3_mat_t *W,
 /* Report active SIMD backend ("ARM64-NEON-TBL", "x86-AVX2-PSHUFB", or "C11-Scalar-LUT4") */
 const char *qi_b3_simd_backend_name(void);
 
+/* Reusable parallel-for over [0, total_items) using the same Top-Down worker pool */
+typedef void (*qi_b3_pfor_fn)(uint32_t start, uint32_t end, uint32_t tid, void *ctx);
+void qi_b3_parallel_for(uint32_t total_items, uint32_t n_threads,
+                        qi_b3_pfor_fn fn, void *ctx);
+
 /* Shutdown persistent worker pool cleanly at process exit */
 void qi_b3_pool_shutdown(void);
 

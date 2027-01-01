@@ -621,7 +621,7 @@ class MainActivity : AppCompatActivity(), QiEngine.Listener, QiModelManager.List
             val sz = Formatter.formatShortFileSize(this, File(ditPath).length())
             val qTag = if (qwenPath != null) " + Qwen3(.tdb3t)" else ""
             val vaeTag = if (vaePath != null) " + VAE(.tdb3vae)" else ""
-            val modeTag = if (QiVisionModule.isFullFlux2Ready()) "384px Real" else "Mini Teste"
+            val modeTag = if (QiVisionModule.isFullFlux2Ready()) "256px Real" else "Mini Teste"
             tvVisionStatus.text = "✅ Ativo ($modeTag): ${File(ditPath).name} ($sz)$qTag$vaeTag · ${QiVisionModule.backendInfo()}"
         }
     }

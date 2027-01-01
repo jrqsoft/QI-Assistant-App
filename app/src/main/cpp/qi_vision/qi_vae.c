@@ -4,6 +4,7 @@
  */
 
 #include "qi_vae.h"
+#include "qi_b3_gemm.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -62,35 +63,97 @@ void qi_vae_silu_inplace(float *x, size_t n) {
     }
 }
 
-void qi_vae_conv2d_3x3(const float *x, const float *w, const float *b,
-                       uint32_t Cin, uint32_t Cout, uint32_t H, uint32_t W,
-                       float *y) {
-    const size_t hw = (size_t)H * W;
-    for (uint32_t oc = 0; oc < Cout; ++oc) {
-        float *yo = y + (size_t)oc * hw;
-        float bias = b ? b[oc] : 0.0f;
+typedef struct {
+    const float *x, *w, *b;
+    uint32_t     Cin, Cout, H, W;
+    float       *y;
+} vae_conv3_ctx_t;
+
+static void vae_conv3_worker(uint32_t oc_start, uint32_t oc_end, uint32_t tid, void *arg) {
+    (void)tid;
+    const vae_conv3_ctx_t *p = (const vae_conv3_ctx_t *)arg;
+    const uint32_t Cin = p->Cin;
+    const uint32_t H   = p->H;
+    const uint32_t W   = p->W;
+    const size_t   hw  = (size_t)H * W;
+
+    for (uint32_t oc = oc_start; oc < oc_end; ++oc) {
+        float *yo = p->y + (size_t)oc * hw;
+        float bias = p->b ? p->b[oc] : 0.0f;
         for (size_t i = 0; i < hw; ++i) yo[i] = bias;
 
         for (uint32_t ic = 0; ic < Cin; ++ic) {
-            const float *xi = x + (size_t)ic * hw;
-            const float *k  = w + ((size_t)oc * Cin + ic) * 9u;
-            for (uint32_t r = 0; r < H; ++r) {
-                for (uint32_t c = 0; c < W; ++c) {
-                    float acc = 0.0f;
-                    for (int dr = -1; dr <= 1; ++dr) {
-                        int rr = (int)r + dr;
-                        if (rr < 0 || rr >= (int)H) continue;
-                        for (int dc = -1; dc <= 1; ++dc) {
-                            int cc = (int)c + dc;
-                            if (cc < 0 || cc >= (int)W) continue;
-                            acc += xi[(size_t)rr * W + (size_t)cc] * k[(dr + 1) * 3 + (dc + 1)];
-                        }
+            const float *xi = p->x + (size_t)ic * hw;
+            const float *k  = p->w + ((size_t)oc * Cin + ic) * 9u;
+            const float k0 = k[0], k1 = k[1], k2 = k[2];
+            const float k3 = k[3], k4 = k[4], k5 = k[5];
+            const float k6 = k[6], k7 = k[7], k8 = k[8];
+
+            if (H >= 3u && W >= 3u) {
+                /* Branchless interior [1..H-2] x [1..W-2] — auto-vectorizes to NEON/AVX2 FMA! */
+                for (uint32_t r = 1u; r < H - 1u; ++r) {
+                    const float *r0 = xi + (size_t)(r - 1u) * W;
+                    const float *r1 = xi + (size_t)r * W;
+                    const float *r2 = xi + (size_t)(r + 1u) * W;
+                    float *yr = yo + (size_t)r * W;
+                    for (uint32_t c = 1u; c < W - 1u; ++c) {
+                        yr[c] += r0[c - 1u] * k0 + r0[c] * k1 + r0[c + 1u] * k2
+                               + r1[c - 1u] * k3 + r1[c] * k4 + r1[c + 1u] * k5
+                               + r2[c - 1u] * k6 + r2[c] * k7 + r2[c + 1u] * k8;
                     }
-                    yo[(size_t)r * W + c] += acc;
+                    /* Left & right border pixels on row r */
+                    yr[0]     += r0[0]*k1 + r0[1]*k2 + r1[0]*k4 + r1[1]*k5 + r2[0]*k7 + r2[1]*k8;
+                    yr[W - 1] += r0[W-2]*k0 + r0[W-1]*k1 + r1[W-2]*k3 + r1[W-1]*k4 + r2[W-2]*k6 + r2[W-1]*k7;
+                }
+                /* Top (r=0) and bottom (r=H-1) rows */
+                for (uint32_t b_idx = 0; b_idx < 2u; ++b_idx) {
+                    uint32_t r = (b_idx == 0u) ? 0u : (H - 1u);
+                    float *yr = yo + (size_t)r * W;
+                    for (uint32_t c = 0; c < W; ++c) {
+                        float acc = 0.0f;
+                        for (int dr = -1; dr <= 1; ++dr) {
+                            int rr = (int)r + dr;
+                            if (rr < 0 || rr >= (int)H) continue;
+                            for (int dc = -1; dc <= 1; ++dc) {
+                                int cc = (int)c + dc;
+                                if (cc < 0 || cc >= (int)W) continue;
+                                acc += xi[(size_t)rr * W + (size_t)cc] * k[(dr + 1) * 3 + (dc + 1)];
+                            }
+                        }
+                        yr[c] += acc;
+                    }
+                }
+            } else {
+                for (uint32_t r = 0; r < H; ++r) {
+                    for (uint32_t c = 0; c < W; ++c) {
+                        float acc = 0.0f;
+                        for (int dr = -1; dr <= 1; ++dr) {
+                            int rr = (int)r + dr;
+                            if (rr < 0 || rr >= (int)H) continue;
+                            for (int dc = -1; dc <= 1; ++dc) {
+                                int cc = (int)c + dc;
+                                if (cc < 0 || cc >= (int)W) continue;
+                                acc += xi[(size_t)rr * W + (size_t)cc] * k[(dr + 1) * 3 + (dc + 1)];
+                            }
+                        }
+                        yo[(size_t)r * W + c] += acc;
+                    }
                 }
             }
         }
     }
+}
+
+void qi_vae_conv2d_3x3(const float *x, const float *w, const float *b,
+                       uint32_t Cin, uint32_t Cout, uint32_t H, uint32_t W,
+                       float *y) {
+    vae_conv3_ctx_t ctx = { x, w, b, Cin, Cout, H, W, y };
+    int ncpu = qi_bm_online_cpus();
+    int res  = qi_bm_os_reserved_cpus(ncpu);
+    uint32_t threads = (ncpu > res) ? (uint32_t)(ncpu - res) : 1u;
+    if (threads > 8u) threads = 8u;
+    if (Cout < 4u || (size_t)Cin * Cout * H * W < 65536u) threads = 1u;
+    qi_b3_parallel_for(Cout, threads, vae_conv3_worker, &ctx);
 }
 
 void qi_vae_upsample_2x(const float *x, uint32_t C, uint32_t H, uint32_t W,

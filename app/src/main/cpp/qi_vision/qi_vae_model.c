@@ -4,6 +4,7 @@
  */
 
 #include "qi_vae_model.h"
+#include "qi_b3_gemm.h"
 #include "qi_convert.h"
 #include "qi_vae.h"
 #include <ctype.h>
@@ -50,20 +51,40 @@ static float *unpack_fp16_alloc(const uint16_t *src, size_t n) {
     return dst;
 }
 
-static void conv2d_1x1_fp16(const float *x, const uint16_t *w16, const uint16_t *b16,
-                            uint32_t Cin, uint32_t Cout, uint32_t H, uint32_t W,
-                            float *y) {
-    const size_t hw = (size_t)H * W;
-    for (uint32_t oc = 0; oc < Cout; ++oc) {
-        float *yo = y + (size_t)oc * hw;
-        float bias = b16 ? qi_fp16_to_fp32(b16[oc]) : 0.0f;
+typedef struct {
+    const float    *x;
+    const uint16_t *w16;
+    const uint16_t *b16;
+    uint32_t        Cin, Cout, H, W;
+    float          *y;
+} vae_conv1_ctx_t;
+
+static void vae_conv1_worker(uint32_t oc_start, uint32_t oc_end, uint32_t tid, void *arg) {
+    (void)tid;
+    const vae_conv1_ctx_t *p = (const vae_conv1_ctx_t *)arg;
+    const size_t hw = (size_t)p->H * p->W;
+    for (uint32_t oc = oc_start; oc < oc_end; ++oc) {
+        float *yo = p->y + (size_t)oc * hw;
+        float bias = p->b16 ? qi_fp16_to_fp32(p->b16[oc]) : 0.0f;
         for (size_t i = 0; i < hw; ++i) yo[i] = bias;
-        for (uint32_t ic = 0; ic < Cin; ++ic) {
-            float w = qi_fp16_to_fp32(w16[(size_t)oc * Cin + ic]);
-            const float *xi = x + (size_t)ic * hw;
+        for (uint32_t ic = 0; ic < p->Cin; ++ic) {
+            float w = qi_fp16_to_fp32(p->w16[(size_t)oc * p->Cin + ic]);
+            const float *xi = p->x + (size_t)ic * hw;
             for (size_t i = 0; i < hw; ++i) yo[i] += xi[i] * w;
         }
     }
+}
+
+static void conv2d_1x1_fp16(const float *x, const uint16_t *w16, const uint16_t *b16,
+                            uint32_t Cin, uint32_t Cout, uint32_t H, uint32_t W,
+                            float *y) {
+    vae_conv1_ctx_t ctx = { x, w16, b16, Cin, Cout, H, W, y };
+    int ncpu = qi_bm_online_cpus();
+    int res  = qi_bm_os_reserved_cpus(ncpu);
+    uint32_t threads = (ncpu > res) ? (uint32_t)(ncpu - res) : 1u;
+    if (threads > 8u) threads = 8u;
+    if (Cout < 4u || (size_t)Cin * Cout * H * W < 65536u) threads = 1u;
+    qi_b3_parallel_for(Cout, threads, vae_conv1_worker, &ctx);
 }
 
 static int conv2d_3x3_fp16(const float *x, const uint16_t *w16, const uint16_t *b16,
