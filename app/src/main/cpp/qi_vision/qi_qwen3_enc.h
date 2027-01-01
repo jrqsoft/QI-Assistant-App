@@ -128,11 +128,27 @@ int qi_qwen3_encode_oneshot(const char *tdb3t_path,
                             uint32_t *out_text_dim,
                             double *out_ms);
 
+/* Progress callback for streaming Qwen3 safetensors -> .tdb3t conversion (0..100%) */
+typedef void (*qi_qwen3_conv_progress_cb)(int percent, const char *stage, void *user_ctx);
+
 /*
- * Streaming Safetensors (Qwen3-4B) + optional HuggingFace `tokenizer.json` -> `.tdb3t` converter.
+ * Multi-shard streaming Safetensors (Qwen3-4B: 2 shards) + optional HuggingFace `tokenizer.json`
+ * -> `.tdb3t` converter. Streams directly across shards with < 16 MiB RAM and 0 merged temp files!
  * Quantizes layers 0..26 (dropping unused layers 27..35 and lm_head) to Base-3 (`B3-9` or `B3-27`)
  * and embeds the compiled binary BPE vocab+merges table directly inside the `.tdb3t` file.
  */
+int qi_safetensors_to_tdb3t_multi(const char *const *shard_paths,
+                                  uint32_t n_shards,
+                                  const char *tokenizer_json_path, /* optional, may be NULL */
+                                  const char *tdb3t_path,
+                                  qi_b3_fmt_t target_fmt,
+                                  uint32_t max_layers, /* 0 = auto (27 for FLUX.2 Qwen3-4B) */
+                                  qi_qwen3_conv_progress_cb progress_cb,
+                                  void *user_ctx,
+                                  char *err_buf,
+                                  size_t err_cap);
+
+/* Single-file convenience wrapper over qi_safetensors_to_tdb3t_multi */
 int qi_safetensors_to_tdb3t(const char *safetensors_path,
                             const char *tokenizer_json_path, /* optional, may be NULL */
                             const char *tdb3t_path,

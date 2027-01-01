@@ -132,6 +132,12 @@ object QiVisionModule {
         if (nativeLoaded) nativeCancel()
     }
 
+    interface ConvertProgressCallback {
+        fun onConvertProgress(percent: Int, stage: String)
+    }
+
+    fun isFullFlux2Ready(): Boolean = (isEnabled && ditPath != null && vaePath != null && qwen3Path != null)
+
     fun createPresetOnDevice(
         dstPath: String,
         preset: String = "mini",
@@ -151,9 +157,30 @@ object QiVisionModule {
         return nativeConvertSafetensors(srcSafetensors, dstTdb3v, compactB39)
     }
 
+    fun convertSafetensorsWithProgress(
+        srcSafetensors: String,
+        dstTdb3v: String,
+        compactB39: Boolean = true,
+        progress: ConvertProgressCallback? = null
+    ): String {
+        if (!ensureLibraryLoaded()) return "ERR(-1): libqi_b3_vision.so indisponível"
+        return nativeConvertSafetensorsWithProgress(srcSafetensors, dstTdb3v, compactB39, progress)
+    }
+
     fun convertVaeOnDevice(srcSafetensors: String, dstTdb3vae: String): Int {
         if (!ensureLibraryLoaded()) return -1
         return nativeConvertVaeSafetensors(srcSafetensors, dstTdb3vae)
+    }
+
+    fun convertQwen3ShardsWithProgress(
+        shardPaths: Array<String>,
+        tokenizerJsonPath: String?,
+        dstTdb3t: String,
+        compactB39: Boolean = true,
+        progress: ConvertProgressCallback? = null
+    ): String {
+        if (!ensureLibraryLoaded()) return "ERR(-1): libqi_b3_vision.so indisponível"
+        return nativeConvertQwen3Shards(shardPaths, tokenizerJsonPath, dstTdb3t, compactB39, progress)
     }
 
     fun generate(
@@ -252,9 +279,16 @@ object QiVisionModule {
     @JvmStatic private external fun nativeConvertSafetensors(
         srcPath: String, dstPath: String, compactB39: Boolean
     ): Int
+    @JvmStatic private external fun nativeConvertSafetensorsWithProgress(
+        srcPath: String, dstPath: String, compactB39: Boolean, progressCb: ConvertProgressCallback?
+    ): String
     @JvmStatic private external fun nativeConvertVaeSafetensors(
         srcPath: String, dstPath: String
     ): Int
+    @JvmStatic private external fun nativeConvertQwen3Shards(
+        shardPaths: Array<String>, tokenizerJsonPath: String?, dstPath: String,
+        compactB39: Boolean, progressCb: ConvertProgressCallback?
+    ): String
     @JvmStatic private external fun nativeCreatePreset(
         dstPath: String, preset: String, compactB39: Boolean, seed: Long
     ): Int

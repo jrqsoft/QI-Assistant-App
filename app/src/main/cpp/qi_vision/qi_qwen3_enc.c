@@ -921,9 +921,12 @@ fail:
  * 6. Streaming Safetensors (Qwen3-4B) + tokenizer.json -> .tdb3t Converter
  * ============================================================================ */
 
+#define QI_QWEN3_MAX_SHARDS 16u
+
 typedef struct {
     char     name[192];
     int      dtype; /* 0=F32, 1=F16, 2=BF16 */
+    uint32_t shard_idx;
     uint32_t ndim;
     uint64_t shape[4];
     uint64_t s0, s1;
@@ -932,6 +935,18 @@ typedef struct {
 static const char *q3_ws(const char *p, const char *e) {
     while (p < e && isspace((unsigned char)*p)) p++;
     return p;
+}
+
+static unsigned q3_hex4(const char *p) {
+    unsigned cp = 0;
+    for (int k = 0; k < 4; ++k) {
+        char hc = p[k];
+        unsigned v = (hc >= '0' && hc <= '9') ? (unsigned)(hc - '0')
+                   : (hc >= 'a' && hc <= 'f') ? (unsigned)(hc - 'a' + 10)
+                   : (hc >= 'A' && hc <= 'F') ? (unsigned)(hc - 'A' + 10) : 0u;
+        cp = (cp << 4) | v;
+    }
+    return cp;
 }
 
 static const char *q3_jstr(const char *p, const char *e, char *o, size_t cap) {
@@ -947,15 +962,16 @@ static const char *q3_jstr(const char *p, const char *e, char *o, size_t cap) {
             else if (c == 'r') c = '\r';
             else if (c == 't') c = '\t';
             else if (c == 'u' && p + 4 < e) {
-                unsigned cp = 0;
-                for (int k = 1; k <= 4; ++k) {
-                    char hc = p[k];
-                    unsigned v = (hc >= '0' && hc <= '9') ? (unsigned)(hc - '0')
-                               : (hc >= 'a' && hc <= 'f') ? (unsigned)(hc - 'a' + 10)
-                               : (hc >= 'A' && hc <= 'F') ? (unsigned)(hc - 'A' + 10) : 0u;
-                    cp = (cp << 4) | v;
+                unsigned cp = q3_hex4(p + 1);
+                p += 5;
+                /* Handle UTF-16 surrogate pairs (\uD800..\uDBFF followed by \uDC00..\uDFFF) */
+                if (cp >= 0xD800u && cp <= 0xDBFFu && p + 5 < e && p[0] == '\\' && p[1] == 'u') {
+                    unsigned lo = q3_hex4(p + 2);
+                    if (lo >= 0xDC00u && lo <= 0xDFFFu) {
+                        cp = 0x10000u + (((cp - 0xD800u) << 10) | (lo - 0xDC00u));
+                        p += 6;
+                    }
                 }
-                p += 4;
                 if (cp < 0x80u) {
                     if (o && n + 1 < cap) o[n++] = (char)cp;
                 } else if (cp < 0x800u) {
@@ -963,14 +979,20 @@ static const char *q3_jstr(const char *p, const char *e, char *o, size_t cap) {
                         o[n++] = (char)(0xC0u | (cp >> 6));
                         o[n++] = (char)(0x80u | (cp & 0x3Fu));
                     }
-                } else {
+                } else if (cp < 0x10000u) {
                     if (o && n + 3 < cap) {
                         o[n++] = (char)(0xE0u | (cp >> 12));
                         o[n++] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
                         o[n++] = (char)(0x80u | (cp & 0x3Fu));
                     }
+                } else {
+                    if (o && n + 4 < cap) {
+                        o[n++] = (char)(0xF0u | (cp >> 18));
+                        o[n++] = (char)(0x80u | ((cp >> 12) & 0x3Fu));
+                        o[n++] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+                        o[n++] = (char)(0x80u | (cp & 0x3Fu));
+                    }
                 }
-                p++;
                 continue;
             }
             if (o && n + 1 < cap) o[n++] = c;
@@ -1016,8 +1038,10 @@ static const q3_st_t *q3_st_find(const q3_st_t *arr, size_t n, const char *name)
     return NULL;
 }
 
-static int q3_read_slice_f32(FILE *in, uint64_t data_base, const q3_st_t *t,
+static int q3_read_slice_f32(FILE *const *ins, const uint64_t *data_bases, const q3_st_t *t,
                              size_t elem_off, size_t count, float *dst) {
+    FILE *in = ins[t->shard_idx];
+    uint64_t data_base = data_bases[t->shard_idx];
     size_t elem_sz = (t->dtype == 0) ? 4u : 2u;
     if (fseeko(in, (off_t)(data_base + t->s0 + elem_off * elem_sz), SEEK_SET) != 0) return -1;
     if (t->dtype == 0) return (fread(dst, sizeof(float), count, in) == count) ? 0 : -2;
@@ -1033,14 +1057,14 @@ static int q3_read_slice_f32(FILE *in, uint64_t data_base, const q3_st_t *t,
     return rc;
 }
 
-static int q3_stream_f32(FILE *in, uint64_t base, FILE *out, const q3_st_t *t,
+static int q3_stream_f32(FILE *const *ins, const uint64_t *bases, FILE *out, const q3_st_t *t,
                          size_t cnt, float def, size_t *off) {
     *off = q3_align_up(*off, 64u);
     if (q3_pad_to(out, *off) != 0) return -1;
     float *buf = (float *)malloc(cnt * sizeof(float));
     if (!buf) return -2;
     if (t) {
-        if (q3_read_slice_f32(in, base, t, 0u, cnt, buf) != 0) { free(buf); return -3; }
+        if (q3_read_slice_f32(ins, bases, t, 0u, cnt, buf) != 0) { free(buf); return -3; }
     } else {
         for (size_t i = 0; i < cnt; ++i) buf[i] = def;
     }
@@ -1050,7 +1074,7 @@ static int q3_stream_f32(FILE *in, uint64_t base, FILE *out, const q3_st_t *t,
     return rc;
 }
 
-static int q3_stream_b3(FILE *in, uint64_t base, FILE *out, const q3_st_t *t,
+static int q3_stream_b3(FILE *const *ins, const uint64_t *bases, FILE *out, const q3_st_t *t,
                         uint32_t rows, uint32_t cols, qi_b3_fmt_t fmt, size_t *off) {
     *off = q3_align_up(*off, 64u);
     if (q3_pad_to(out, *off) != 0) return -1;
@@ -1064,7 +1088,7 @@ static int q3_stream_b3(FILE *in, uint64_t base, FILE *out, const q3_st_t *t,
             size_t sc = (size_t)t->shape[1];
             size_t cp = (sc < cols) ? sc : cols;
             memset(rf, 0, (size_t)cols * sizeof(float));
-            if (q3_read_slice_f32(in, base, t, (size_t)r * sc, cp, rf) != 0) { rc = -3; break; }
+            if (q3_read_slice_f32(ins, bases, t, (size_t)r * sc, cp, rf) != 0) { rc = -3; break; }
         } else {
             memset(rf, 0, (size_t)cols * sizeof(float));
         }
@@ -1077,7 +1101,7 @@ static int q3_stream_b3(FILE *in, uint64_t base, FILE *out, const q3_st_t *t,
     return rc;
 }
 
-/* Compile HuggingFace tokenizer.json ("vocab" + "merges") into compact QIBPE01 binary blob */
+/* Compile HuggingFace tokenizer.json ("model": { "vocab", "merges" }) into compact QIBPE01 blob */
 static uint8_t *compile_hf_tokenizer_json(const char *path, size_t *out_len) {
     FILE *f = fopen(path, "rb");
     if (!f) return NULL;
@@ -1089,9 +1113,10 @@ static uint8_t *compile_hf_tokenizer_json(const char *path, size_t *out_len) {
     json[fsz] = '\0';
     fclose(f);
 
-    /* Find "vocab": { ... } */
+    /* Anchor to "model" section first if present, then find "vocab": { ... } */
     const char *end = json + fsz;
-    const char *vp = strstr(json, "\"vocab\"");
+    const char *mroot = strstr(json, "\"model\"");
+    const char *vp = strstr(mroot ? mroot : json, "\"vocab\"");
     if (!vp) { free(json); return NULL; }
     vp = strchr(vp + 7, '{');
     if (!vp) { free(json); return NULL; }
@@ -1236,104 +1261,139 @@ static uint8_t *compile_hf_tokenizer_json(const char *path, size_t *out_len) {
     return blob;
 }
 
-int qi_safetensors_to_tdb3t(const char *safetensors_path,
-                            const char *tokenizer_json_path,
-                            const char *tdb3t_path,
-                            qi_b3_fmt_t target_fmt,
-                            uint32_t max_layers,
-                            char *err_buf,
-                            size_t err_cap) {
-    if (!safetensors_path || !tdb3t_path) return -1;
-    FILE *in = fopen(safetensors_path, "rb");
-    if (!in) {
-        if (err_buf) snprintf(err_buf, err_cap, "cannot open Qwen3 safetensors: %s", safetensors_path);
-        return -2;
-    }
+int qi_safetensors_to_tdb3t_multi(const char *const *shard_paths,
+                                  uint32_t n_shards,
+                                  const char *tokenizer_json_path,
+                                  const char *tdb3t_path,
+                                  qi_b3_fmt_t target_fmt,
+                                  uint32_t max_layers,
+                                  qi_qwen3_conv_progress_cb progress_cb,
+                                  void *user_ctx,
+                                  char *err_buf,
+                                  size_t err_cap) {
+    if (!shard_paths || n_shards == 0u || n_shards > QI_QWEN3_MAX_SHARDS || !tdb3t_path) return -1;
 
-    uint64_t hlen = 0;
-    if (fread(&hlen, 8, 1, in) != 1 || hlen == 0u || hlen > (64u * 1024u * 1024u)) {
-        fclose(in); return -3;
-    }
-    char *json = (char *)malloc((size_t)hlen + 1u);
-    if (!json || fread(json, 1, (size_t)hlen, in) != (size_t)hlen) {
-        free(json); fclose(in); return -4;
-    }
-    json[hlen] = '\0';
-    uint64_t data_base = 8u + hlen;
+    FILE    *ins[QI_QWEN3_MAX_SHARDS];
+    uint64_t data_bases[QI_QWEN3_MAX_SHARDS];
+    memset(ins, 0, sizeof(ins));
+    memset(data_bases, 0, sizeof(data_bases));
 
     q3_st_t *items = NULL;
     size_t count = 0, cap = 0;
-    const char *p = q3_ws(json, json + hlen), *end = json + hlen;
-    if (p < end && *p == '{') p++;
-    while (p && p < end) {
-        p = q3_ws(p, end);
-        if (p >= end || *p == '}') break;
-        if (*p == ',') { p++; continue; }
-        char key[192];
-        p = q3_jstr(p, end, key, sizeof(key));
-        if (!p) break;
-        p = q3_ws(p, end); if (p < end && *p == ':') p++;
-        p = q3_ws(p, end);
-        if (strcmp(key, "__metadata__") == 0 || *p != '{') { p = q3_jskip(p, end); continue; }
-        p++;
-        q3_st_t t;
-        memset(&t, 0, sizeof(t));
-        snprintf(t.name, sizeof(t.name), "%s", key);
-        t.dtype = -1;
+    uint8_t *tok_blob = NULL;
+    FILE *out = NULL;
+    int ret = -7;
+
+    if (progress_cb) progress_cb(2, "Lendo cabeçalhos Qwen3...", user_ctx);
+
+    for (uint32_t s = 0; s < n_shards; ++s) {
+        if (!shard_paths[s]) { ret = -1; goto fail_open; }
+        ins[s] = fopen(shard_paths[s], "rb");
+        if (!ins[s]) {
+            if (err_buf) snprintf(err_buf, err_cap, "cannot open Qwen3 shard: %s", shard_paths[s]);
+            ret = -2;
+            goto fail_open;
+        }
+        uint64_t hlen = 0;
+        if (fread(&hlen, 8, 1, ins[s]) != 1 || hlen == 0u || hlen > (64u * 1024u * 1024u)) {
+            ret = -3;
+            goto fail_open;
+        }
+        char *json = (char *)malloc((size_t)hlen + 1u);
+        if (!json || fread(json, 1, (size_t)hlen, ins[s]) != (size_t)hlen) {
+            free(json);
+            ret = -4;
+            goto fail_open;
+        }
+        json[hlen] = '\0';
+        data_bases[s] = 8u + hlen;
+
+        const char *p = q3_ws(json, json + hlen), *end = json + hlen;
+        if (p < end && *p == '{') p++;
         while (p && p < end) {
             p = q3_ws(p, end);
-            if (p >= end || *p == '}') { if (p < end) p++; break; }
+            if (p >= end || *p == '}') break;
             if (*p == ',') { p++; continue; }
-            char fk[64];
-            p = q3_jstr(p, end, fk, sizeof(fk)); if (!p) break;
+            char key[192];
+            p = q3_jstr(p, end, key, sizeof(key));
+            if (!p) break;
             p = q3_ws(p, end); if (p < end && *p == ':') p++;
             p = q3_ws(p, end);
-            if (strcmp(fk, "dtype") == 0) {
-                char dt[16]; p = q3_jstr(p, end, dt, sizeof(dt));
-                if (strcmp(dt, "F32") == 0) t.dtype = 0;
-                else if (strcmp(dt, "F16") == 0) t.dtype = 1;
-                else if (strcmp(dt, "BF16") == 0) t.dtype = 2;
-            } else if (strcmp(fk, "shape") == 0 && *p == '[') {
-                p++;
-                while (p < end) {
-                    p = q3_ws(p, end);
-                    if (*p == ']') { p++; break; }
-                    if (*p == ',') { p++; continue; }
-                    uint64_t dv = 0; p = q3_ju64(p, end, &dv); if (!p) break;
-                    if (t.ndim < 4u) t.shape[t.ndim++] = dv;
-                }
-            } else if (strcmp(fk, "data_offsets") == 0 && *p == '[') {
-                p++; p = q3_ju64(p, end, &t.s0); p = q3_ws(p, end);
-                if (p && *p == ',') p++;
-                p = q3_ju64(p, end, &t.s1);
-                while (p && p < end && *p != ']') p++;
-                if (p && p < end) p++;
-            } else { p = q3_jskip(p, end); }
-        }
-        if (t.dtype >= 0) {
-            if (count == cap) {
-                cap = cap ? cap * 2u : 256u;
-                items = (q3_st_t *)realloc(items, cap * sizeof(*items));
+            if (strcmp(key, "__metadata__") == 0 || *p != '{') { p = q3_jskip(p, end); continue; }
+            p++;
+            q3_st_t t;
+            memset(&t, 0, sizeof(t));
+            snprintf(t.name, sizeof(t.name), "%s", key);
+            t.dtype = -1;
+            t.shard_idx = s;
+            while (p && p < end) {
+                p = q3_ws(p, end);
+                if (p >= end || *p == '}') { if (p < end) p++; break; }
+                if (*p == ',') { p++; continue; }
+                char fk[64];
+                p = q3_jstr(p, end, fk, sizeof(fk)); if (!p) break;
+                p = q3_ws(p, end); if (p < end && *p == ':') p++;
+                p = q3_ws(p, end);
+                if (strcmp(fk, "dtype") == 0) {
+                    char dt[16]; p = q3_jstr(p, end, dt, sizeof(dt));
+                    if (strcmp(dt, "F32") == 0) t.dtype = 0;
+                    else if (strcmp(dt, "F16") == 0) t.dtype = 1;
+                    else if (strcmp(dt, "BF16") == 0) t.dtype = 2;
+                } else if (strcmp(fk, "shape") == 0 && *p == '[') {
+                    p++;
+                    while (p < end) {
+                        p = q3_ws(p, end);
+                        if (*p == ']') { p++; break; }
+                        if (*p == ',') { p++; continue; }
+                        uint64_t dv = 0; p = q3_ju64(p, end, &dv); if (!p) break;
+                        if (t.ndim < 4u) t.shape[t.ndim++] = dv;
+                    }
+                } else if (strcmp(fk, "data_offsets") == 0 && *p == '[') {
+                    p++; p = q3_ju64(p, end, &t.s0); p = q3_ws(p, end);
+                    if (p && *p == ',') p++;
+                    p = q3_ju64(p, end, &t.s1);
+                    while (p && p < end && *p != ']') p++;
+                    if (p && p < end) p++;
+                } else { p = q3_jskip(p, end); }
             }
-            items[count++] = t;
+            if (t.dtype >= 0) {
+                if (count == cap) {
+                    cap = cap ? cap * 2u : 256u;
+                    items = (q3_st_t *)realloc(items, cap * sizeof(*items));
+                }
+                items[count++] = t;
+            }
         }
+        free(json);
     }
-    free(json);
 
-    const q3_st_t *emb_t  = q3_st_find(items, count, "model.embed_tokens.weight");
-    const q3_st_t *q0_t   = q3_st_find(items, count, "model.layers.0.self_attn.q_proj.weight");
-    const q3_st_t *k0_t   = q3_st_find(items, count, "model.layers.0.self_attn.k_proj.weight");
-    const q3_st_t *qn0_t  = q3_st_find(items, count, "model.layers.0.self_attn.q_norm.weight");
-    const q3_st_t *g0_t   = q3_st_find(items, count, "model.layers.0.mlp.gate_proj.weight");
+    /* Auto-detect "model." vs "model.language_model." prefix */
+    const char *pfx = "model.";
+    if (!q3_st_find(items, count, "model.embed_tokens.weight") &&
+        q3_st_find(items, count, "model.language_model.embed_tokens.weight")) {
+        pfx = "model.language_model.";
+    }
+
+    char nm[192];
+    snprintf(nm, sizeof(nm), "%sembed_tokens.weight", pfx);
+    const q3_st_t *emb_t = q3_st_find(items, count, nm);
+    snprintf(nm, sizeof(nm), "%slayers.0.self_attn.q_proj.weight", pfx);
+    const q3_st_t *q0_t  = q3_st_find(items, count, nm);
+    snprintf(nm, sizeof(nm), "%slayers.0.self_attn.k_proj.weight", pfx);
+    const q3_st_t *k0_t  = q3_st_find(items, count, nm);
+    snprintf(nm, sizeof(nm), "%slayers.0.self_attn.q_norm.weight", pfx);
+    const q3_st_t *qn0_t = q3_st_find(items, count, nm);
+    snprintf(nm, sizeof(nm), "%slayers.0.mlp.gate_proj.weight", pfx);
+    const q3_st_t *g0_t  = q3_st_find(items, count, nm);
     if (!emb_t || !q0_t || !k0_t || !g0_t) {
-        if (err_buf) snprintf(err_buf, err_cap, "missing Qwen3 core tensors in safetensors");
-        free(items); fclose(in); return -5;
+        if (err_buf) snprintf(err_buf, err_cap, "missing Qwen3 core tensors across %u shard(s)", n_shards);
+        ret = -5;
+        goto fail_open;
     }
 
     uint32_t total_found = 0u;
     for (uint32_t i = 0; i < 128u; ++i) {
-        char nm[96];
-        snprintf(nm, sizeof(nm), "model.layers.%u.self_attn.q_proj.weight", i);
+        snprintf(nm, sizeof(nm), "%slayers.%u.self_attn.q_proj.weight", pfx, i);
         if (q3_st_find(items, count, nm)) total_found = i + 1u;
         else break;
     }
@@ -1372,13 +1432,14 @@ int qi_safetensors_to_tdb3t(const char *safetensors_path,
     h.rms_eps           = 1e-6f;
     h.data_offset       = QI_TDB3T_PAGE_ALIGN;
 
+    if (progress_cb) progress_cb(5, "Compilando tokenizador BPE...", user_ctx);
     size_t tok_len = 0u;
-    uint8_t *tok_blob = (tokenizer_json_path && tokenizer_json_path[0])
-                      ? compile_hf_tokenizer_json(tokenizer_json_path, &tok_len) : NULL;
+    tok_blob = (tokenizer_json_path && tokenizer_json_path[0])
+             ? compile_hf_tokenizer_json(tokenizer_json_path, &tok_len) : NULL;
 
-    FILE *out = fopen(tdb3t_path, "wb");
-    if (!out) { free(tok_blob); free(items); fclose(in); return -6; }
-    fwrite(&h, sizeof(h), 1, out);
+    out = fopen(tdb3t_path, "wb");
+    if (!out) { ret = -6; goto fail_open; }
+    if (fwrite(&h, sizeof(h), 1, out) != 1) goto fail_io;
 
     size_t off = h.data_offset;
     const uint32_t D   = h.hidden_size;
@@ -1388,80 +1449,108 @@ int qi_safetensors_to_tdb3t(const char *safetensors_path,
     const uint32_t HD  = h.head_dim;
 
     /* 1. Stream embed_tokens -> FP16 */
+    if (progress_cb) progress_cb(8, "Convertendo embeddings Qwen3...", user_ctx);
     off = q3_align_up(off, QI_TDB3T_PAGE_ALIGN);
-    if (q3_pad_to(out, off) != 0) goto fail;
+    if (q3_pad_to(out, off) != 0) goto fail_io;
     {
         float    *rf = (float *)malloc((size_t)D * sizeof(float));
         uint16_t *rh = (uint16_t *)malloc((size_t)D * sizeof(uint16_t));
-        if (!rf || !rh) { free(rf); free(rh); goto fail; }
+        if (!rf || !rh) { free(rf); free(rh); goto fail_io; }
         for (uint32_t v = 0; v < h.vocab_size; ++v) {
-            if (q3_read_slice_f32(in, data_base, emb_t, (size_t)v * D, D, rf) != 0) {
-                free(rf); free(rh); goto fail;
+            if (q3_read_slice_f32(ins, data_bases, emb_t, (size_t)v * D, D, rf) != 0) {
+                free(rf); free(rh); goto fail_io;
             }
             for (uint32_t d = 0; d < D; ++d) rh[d] = q3_f32_to_f16(rf[d]);
-            if (fwrite(rh, sizeof(uint16_t), D, out) != D) { free(rf); free(rh); goto fail; }
+            if (fwrite(rh, sizeof(uint16_t), D, out) != D) { free(rf); free(rh); goto fail_io; }
+            if (progress_cb && (v & 8191u) == 0u && h.vocab_size > 0u) {
+                int pct = 8 + (int)((14u * v) / h.vocab_size);
+                progress_cb(pct, "Convertendo embeddings Qwen3...", user_ctx);
+            }
         }
         free(rf); free(rh);
         off += (size_t)h.vocab_size * D * sizeof(uint16_t);
     }
 
-    /* 2. Stream layers 0..keep_layers-1 -> Base-3 */
-    char nm[160];
+    /* 2. Stream layers 0..keep_layers-1 -> Base-3 directly across shards */
     for (uint32_t l = 0; l < keep_layers; ++l) {
+        if (progress_cb) {
+            char stg[64];
+            snprintf(stg, sizeof(stg), "Qwen3 Base-3 camada %u/%u...", l + 1u, keep_layers);
+            int pct = 22 + (int)((74u * l) / (keep_layers ? keep_layers : 1u));
+            progress_cb(pct, stg, user_ctx);
+        }
         off = q3_align_up(off, QI_TDB3T_PAGE_ALIGN);
-        snprintf(nm, sizeof(nm), "model.layers.%u.input_layernorm.weight", l);
-        if (q3_stream_f32(in, data_base, out, q3_st_find(items, count, nm), D, 1.0f, &off) != 0) goto fail;
-        snprintf(nm, sizeof(nm), "model.layers.%u.post_attention_layernorm.weight", l);
-        if (q3_stream_f32(in, data_base, out, q3_st_find(items, count, nm), D, 1.0f, &off) != 0) goto fail;
-        snprintf(nm, sizeof(nm), "model.layers.%u.self_attn.q_norm.weight", l);
-        if (q3_stream_f32(in, data_base, out, q3_st_find(items, count, nm), HD, 1.0f, &off) != 0) goto fail;
-        snprintf(nm, sizeof(nm), "model.layers.%u.self_attn.k_norm.weight", l);
-        if (q3_stream_f32(in, data_base, out, q3_st_find(items, count, nm), HD, 1.0f, &off) != 0) goto fail;
+        snprintf(nm, sizeof(nm), "%slayers.%u.input_layernorm.weight", pfx, l);
+        if (q3_stream_f32(ins, data_bases, out, q3_st_find(items, count, nm), D, 1.0f, &off) != 0) goto fail_io;
+        snprintf(nm, sizeof(nm), "%slayers.%u.post_attention_layernorm.weight", pfx, l);
+        if (q3_stream_f32(ins, data_bases, out, q3_st_find(items, count, nm), D, 1.0f, &off) != 0) goto fail_io;
+        snprintf(nm, sizeof(nm), "%slayers.%u.self_attn.q_norm.weight", pfx, l);
+        if (q3_stream_f32(ins, data_bases, out, q3_st_find(items, count, nm), HD, 1.0f, &off) != 0) goto fail_io;
+        snprintf(nm, sizeof(nm), "%slayers.%u.self_attn.k_norm.weight", pfx, l);
+        if (q3_stream_f32(ins, data_bases, out, q3_st_find(items, count, nm), HD, 1.0f, &off) != 0) goto fail_io;
 
-        snprintf(nm, sizeof(nm), "model.layers.%u.self_attn.q_proj.weight", l);
-        if (q3_stream_b3(in, data_base, out, q3_st_find(items, count, nm), QD, D, target_fmt, &off) != 0) goto fail;
-        snprintf(nm, sizeof(nm), "model.layers.%u.self_attn.k_proj.weight", l);
-        if (q3_stream_b3(in, data_base, out, q3_st_find(items, count, nm), KVD, D, target_fmt, &off) != 0) goto fail;
-        snprintf(nm, sizeof(nm), "model.layers.%u.self_attn.v_proj.weight", l);
-        if (q3_stream_b3(in, data_base, out, q3_st_find(items, count, nm), KVD, D, target_fmt, &off) != 0) goto fail;
-        snprintf(nm, sizeof(nm), "model.layers.%u.self_attn.o_proj.weight", l);
-        if (q3_stream_b3(in, data_base, out, q3_st_find(items, count, nm), D, QD, target_fmt, &off) != 0) goto fail;
-        snprintf(nm, sizeof(nm), "model.layers.%u.mlp.gate_proj.weight", l);
-        if (q3_stream_b3(in, data_base, out, q3_st_find(items, count, nm), M, D, target_fmt, &off) != 0) goto fail;
-        snprintf(nm, sizeof(nm), "model.layers.%u.mlp.up_proj.weight", l);
-        if (q3_stream_b3(in, data_base, out, q3_st_find(items, count, nm), M, D, target_fmt, &off) != 0) goto fail;
-        snprintf(nm, sizeof(nm), "model.layers.%u.mlp.down_proj.weight", l);
-        if (q3_stream_b3(in, data_base, out, q3_st_find(items, count, nm), D, M, target_fmt, &off) != 0) goto fail;
+        snprintf(nm, sizeof(nm), "%slayers.%u.self_attn.q_proj.weight", pfx, l);
+        if (q3_stream_b3(ins, data_bases, out, q3_st_find(items, count, nm), QD, D, target_fmt, &off) != 0) goto fail_io;
+        snprintf(nm, sizeof(nm), "%slayers.%u.self_attn.k_proj.weight", pfx, l);
+        if (q3_stream_b3(ins, data_bases, out, q3_st_find(items, count, nm), KVD, D, target_fmt, &off) != 0) goto fail_io;
+        snprintf(nm, sizeof(nm), "%slayers.%u.self_attn.v_proj.weight", pfx, l);
+        if (q3_stream_b3(ins, data_bases, out, q3_st_find(items, count, nm), KVD, D, target_fmt, &off) != 0) goto fail_io;
+        snprintf(nm, sizeof(nm), "%slayers.%u.self_attn.o_proj.weight", pfx, l);
+        if (q3_stream_b3(ins, data_bases, out, q3_st_find(items, count, nm), D, QD, target_fmt, &off) != 0) goto fail_io;
+        snprintf(nm, sizeof(nm), "%slayers.%u.mlp.gate_proj.weight", pfx, l);
+        if (q3_stream_b3(ins, data_bases, out, q3_st_find(items, count, nm), M, D, target_fmt, &off) != 0) goto fail_io;
+        snprintf(nm, sizeof(nm), "%slayers.%u.mlp.up_proj.weight", pfx, l);
+        if (q3_stream_b3(ins, data_bases, out, q3_st_find(items, count, nm), M, D, target_fmt, &off) != 0) goto fail_io;
+        snprintf(nm, sizeof(nm), "%slayers.%u.mlp.down_proj.weight", pfx, l);
+        if (q3_stream_b3(ins, data_bases, out, q3_st_find(items, count, nm), D, M, target_fmt, &off) != 0) goto fail_io;
     }
 
     /* 3. Append embedded binary BPE tokenizer (page-aligned tail!) */
+    if (progress_cb) progress_cb(97, "Gravando tokenizador BPE...", user_ctx);
     off = q3_align_up(off, QI_TDB3T_PAGE_ALIGN);
-    if (q3_pad_to(out, off) != 0) goto fail;
+    if (q3_pad_to(out, off) != 0) goto fail_io;
     if (tok_blob && tok_len > 0u) {
         h.tok_offset = (uint64_t)off;
         h.tok_bytes  = (uint64_t)tok_len;
-        if (fwrite(tok_blob, 1, tok_len, out) != tok_len) goto fail;
+        if (fwrite(tok_blob, 1, tok_len, out) != tok_len) goto fail_io;
         off += tok_len;
         off = q3_align_up(off, QI_TDB3T_PAGE_ALIGN);
-        if (q3_pad_to(out, off) != 0) goto fail;
+        if (q3_pad_to(out, off) != 0) goto fail_io;
     }
 
     h.total_bytes = (uint64_t)off;
     fseeko(out, 0, SEEK_SET);
-    if (fwrite(&h, sizeof(h), 1, out) != 1) goto fail;
+    if (fwrite(&h, sizeof(h), 1, out) != 1) goto fail_io;
 
     fclose(out);
     free(tok_blob);
     free(items);
-    fclose(in);
+    for (uint32_t s = 0; s < n_shards; ++s) if (ins[s]) fclose(ins[s]);
+    if (progress_cb) progress_cb(100, "Qwen3 Base-3 (.tdb3t) pronto!", user_ctx);
     return 0;
 
-fail:
+fail_io:
     if (err_buf && err_buf[0] == '\0') snprintf(err_buf, err_cap, "I/O error writing .tdb3t");
-    fclose(out);
+    if (out) fclose(out);
     remove(tdb3t_path);
+    ret = -7;
+
+fail_open:
     free(tok_blob);
     free(items);
-    fclose(in);
-    return -7;
+    for (uint32_t s = 0; s < n_shards; ++s) if (ins[s]) fclose(ins[s]);
+    return ret;
+}
+
+int qi_safetensors_to_tdb3t(const char *safetensors_path,
+                            const char *tokenizer_json_path,
+                            const char *tdb3t_path,
+                            qi_b3_fmt_t target_fmt,
+                            uint32_t max_layers,
+                            char *err_buf,
+                            size_t err_cap) {
+    if (!safetensors_path) return -1;
+    return qi_safetensors_to_tdb3t_multi(&safetensors_path, 1u, tokenizer_json_path,
+                                         tdb3t_path, target_fmt, max_layers,
+                                         NULL, NULL, err_buf, err_cap);
 }

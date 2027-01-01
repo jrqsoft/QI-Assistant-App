@@ -791,8 +791,13 @@ class QiOverlayService : Service(), QiEngine.Listener {
             .trim('"', '\'', '“', '”')
             .ifBlank { prompt.trim().trim('"', '\'', '“', '”') }
         val steps = 4
-        val imgW = if (isVideo) 128 else 256
-        val imgH = if (isVideo) 128 else 256
+        val fullFlux2 = QiVisionModule.isFullFlux2Ready()
+        val imgW = when {
+            isVideo -> 128
+            fullFlux2 -> 384
+            else -> 256
+        }
+        val imgH = imgW
         val frames = if (isVideo) 4 else 1
 
         /* Expand chat panel height so both the inline image AND Save button fit without scrolling */

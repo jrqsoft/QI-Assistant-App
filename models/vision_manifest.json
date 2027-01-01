@@ -1,0 +1,48 @@
+{
+  "version": 1,
+  "updated_at": "2027-01-01",
+  "models": [
+    {
+      "id": "flux2-klein-4b-b3-9",
+      "name": "📸 FLUX.2-klein-4B Base-3 (Foto Real · 4 Passos · Apache-2.0)",
+      "description": "Pipeline 3-Estágios Zero-Leak (Qwen3 .tdb3t → FLUX.2 DiT .tdb3v → AutoencoderKL .tdb3vae). Baixa, converte para Base-3 B3-9 e apaga os arquivos brutos automaticamente! RAM volta a 0 B após cada foto.",
+      "compact_b3_9": true,
+      "steps": 4,
+      "default_width": 384,
+      "default_height": 384,
+      "final_disk_bytes": 5583457484,
+      "min_free_bytes": 9663676416,
+      "min_ram_gb": 6,
+      "recommended": true,
+      "vae": {
+        "output_filename": "flux2_vae.tdb3vae",
+        "source_filename": "vae_diffusion_pytorch_model.safetensors",
+        "url": "https://huggingface.co/black-forest-labs/FLUX.2-klein-4B/resolve/main/vae/diffusion_pytorch_model.safetensors",
+        "size_bytes": 168100000
+      },
+      "dit": {
+        "output_filename": "flux2_klein_4b_b3_9.tdb3v",
+        "source_filename": "dit_diffusion_pytorch_model.safetensors",
+        "url": "https://huggingface.co/black-forest-labs/FLUX.2-klein-4B/resolve/main/transformer/diffusion_pytorch_model.safetensors",
+        "size_bytes": 7750000000
+      },
+      "qwen3": {
+        "output_filename": "flux2_qwen3_b3_9.tdb3t",
+        "tokenizer_filename": "qwen3_tokenizer.json",
+        "tokenizer_url": "https://huggingface.co/black-forest-labs/FLUX.2-klein-4B/resolve/main/tokenizer/tokenizer.json",
+        "shards": [
+          {
+            "filename": "qwen3_shard_1_of_2.safetensors",
+            "url": "https://huggingface.co/black-forest-labs/FLUX.2-klein-4B/resolve/main/text_encoder/model-00001-of-00002.safetensors",
+            "size_bytes": 4970000000
+          },
+          {
+            "filename": "qwen3_shard_2_of_2.safetensors",
+            "url": "https://huggingface.co/black-forest-labs/FLUX.2-klein-4B/resolve/main/text_encoder/model-00002-of-00002.safetensors",
+            "size_bytes": 3080000000
+          }
+        ]
+      }
+    }
+  ]
+}

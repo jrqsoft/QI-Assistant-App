@@ -171,6 +171,20 @@ Java_com_jrqsoft_qi_QiVisionModule_nativeGenerateOneShot(JNIEnv *env, jclass cls
         width, height, steps, n_frames, n_threads, seed, flash_stream, progress_cb);
 }
 
+typedef struct {
+    JNIEnv   *env;
+    jobject   cb_obj;
+    jmethodID cb_mid;
+} jni_conv_prog_t;
+
+static void jni_conv_progress_bridge(int percent, const char *stage, void *arg) {
+    jni_conv_prog_t *jp = (jni_conv_prog_t *)arg;
+    if (!jp || !jp->cb_obj || !jp->cb_mid) return;
+    jstring jstage = (*jp->env)->NewStringUTF(jp->env, stage ? stage : "");
+    (*jp->env)->CallVoidMethod(jp->env, jp->cb_obj, jp->cb_mid, (jint)percent, jstage);
+    (*jp->env)->DeleteLocalRef(jp->env, jstage);
+}
+
 JNIEXPORT jint JNICALL
 Java_com_jrqsoft_qi_QiVisionModule_nativeConvertSafetensors(JNIEnv *env, jclass cls,
                                                             jstring jsrc, jstring jdst,
@@ -187,6 +201,44 @@ Java_com_jrqsoft_qi_QiVisionModule_nativeConvertSafetensors(JNIEnv *env, jclass 
     return (jint)rc;
 }
 
+JNIEXPORT jstring JNICALL
+Java_com_jrqsoft_qi_QiVisionModule_nativeConvertSafetensorsWithProgress(JNIEnv *env, jclass cls,
+                                                                        jstring jsrc, jstring jdst,
+                                                                        jboolean compact_b3_9,
+                                                                        jobject progress_cb) {
+    (void)cls;
+    const char *src = (*env)->GetStringUTFChars(env, jsrc, NULL);
+    const char *dst = (*env)->GetStringUTFChars(env, jdst, NULL);
+
+    jni_conv_prog_t jp = { env, NULL, NULL };
+    if (progress_cb) {
+        jclass ccls = (*env)->GetObjectClass(env, progress_cb);
+        jp.cb_obj = progress_cb;
+        jp.cb_mid = (*env)->GetMethodID(env, ccls, "onConvertProgress", "(ILjava/lang/String;)V");
+        (*env)->DeleteLocalRef(env, ccls);
+    }
+
+    char err[256] = {0};
+    qi_conv_report_t rep;
+    memset(&rep, 0, sizeof(rep));
+    int rc = qi_safetensors_to_tdb3v(src, dst,
+                                     compact_b3_9 ? QI_B3_FMT_B3_9 : QI_B3_FMT_B3_27,
+                                     jp.cb_mid ? jni_conv_progress_bridge : NULL,
+                                     &jp, &rep, err, sizeof(err));
+    (*env)->ReleaseStringUTFChars(env, jsrc, src);
+    (*env)->ReleaseStringUTFChars(env, jdst, dst);
+    qi_vision_flush_buffers();
+
+    char res[320];
+    if (rc == 0) {
+        snprintf(res, sizeof(res), "OK|tensors=%u|b3=%u|cos=%.4f",
+                 rep.tensors_converted, rep.b3_matrices, rep.mean_b3_cosine);
+    } else {
+        snprintf(res, sizeof(res), "ERR(%d): %s", rc, err[0] ? err : "falha na conversão DiT");
+    }
+    return (*env)->NewStringUTF(env, res);
+}
+
 JNIEXPORT jint JNICALL
 Java_com_jrqsoft_qi_QiVisionModule_nativeConvertVaeSafetensors(JNIEnv *env, jclass cls,
                                                                jstring jsrc, jstring jdst) {
@@ -198,6 +250,69 @@ Java_com_jrqsoft_qi_QiVisionModule_nativeConvertVaeSafetensors(JNIEnv *env, jcla
     (*env)->ReleaseStringUTFChars(env, jdst, dst);
     qi_vision_flush_buffers();
     return (jint)rc;
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_jrqsoft_qi_QiVisionModule_nativeConvertQwen3Shards(JNIEnv *env, jclass cls,
+                                                            jobjectArray jshards,
+                                                            jstring jtok_json,
+                                                            jstring jdst,
+                                                            jboolean compact_b3_9,
+                                                            jobject progress_cb) {
+    (void)cls;
+    if (!jshards || !jdst) {
+        return (*env)->NewStringUTF(env, "ERR(-1): argumentos inválidos");
+    }
+    jsize n = (*env)->GetArrayLength(env, jshards);
+    if (n <= 0 || n > 16) {
+        return (*env)->NewStringUTF(env, "ERR(-1): número de shards inválido");
+    }
+
+    jstring     jstrs[16];
+    const char *cpaths[16];
+    memset(jstrs, 0, sizeof(jstrs));
+    memset(cpaths, 0, sizeof(cpaths));
+    for (jsize i = 0; i < n; ++i) {
+        jstrs[i] = (jstring)(*env)->GetObjectArrayElement(env, jshards, i);
+        cpaths[i] = jstrs[i] ? (*env)->GetStringUTFChars(env, jstrs[i], NULL) : NULL;
+    }
+
+    const char *tok_path = jtok_json ? (*env)->GetStringUTFChars(env, jtok_json, NULL) : NULL;
+    const char *dst_path = (*env)->GetStringUTFChars(env, jdst, NULL);
+
+    jni_conv_prog_t jp = { env, NULL, NULL };
+    if (progress_cb) {
+        jclass ccls = (*env)->GetObjectClass(env, progress_cb);
+        jp.cb_obj = progress_cb;
+        jp.cb_mid = (*env)->GetMethodID(env, ccls, "onConvertProgress", "(ILjava/lang/String;)V");
+        (*env)->DeleteLocalRef(env, ccls);
+    }
+
+    char err[256] = {0};
+    int rc = qi_safetensors_to_tdb3t_multi(
+        cpaths, (uint32_t)n,
+        (tok_path && tok_path[0]) ? tok_path : NULL,
+        dst_path,
+        compact_b3_9 ? QI_B3_FMT_B3_9 : QI_B3_FMT_B3_27,
+        0u, /* auto: 27 layers for FLUX.2 Qwen3-4B */
+        jp.cb_mid ? jni_conv_progress_bridge : NULL,
+        &jp, err, sizeof(err));
+
+    for (jsize i = 0; i < n; ++i) {
+        if (jstrs[i] && cpaths[i]) (*env)->ReleaseStringUTFChars(env, jstrs[i], cpaths[i]);
+        if (jstrs[i]) (*env)->DeleteLocalRef(env, jstrs[i]);
+    }
+    if (tok_path) (*env)->ReleaseStringUTFChars(env, jtok_json, tok_path);
+    (*env)->ReleaseStringUTFChars(env, jdst, dst_path);
+    qi_vision_flush_buffers();
+
+    char res[320];
+    if (rc == 0) {
+        snprintf(res, sizeof(res), "OK");
+    } else {
+        snprintf(res, sizeof(res), "ERR(%d): %s", rc, err[0] ? err : "falha na conversão Qwen3");
+    }
+    return (*env)->NewStringUTF(env, res);
 }
 
 JNIEXPORT jint JNICALL
