@@ -50,4 +50,8 @@
 
 ## Licença
 
-Apache License 2.0 (veja [LICENSE](LICENSE)).
+**PolyForm Noncommercial License 1.0.0** (`SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0`) — veja [LICENSE](LICENSE) e [NOTICE](NOTICE).
+
+- **Uso não comercial gratuito:** você pode usar, testar, estudar, modificar e redistribuir para fins não comerciais (uso pessoal, estudo, pesquisa, hobby, instituições educacionais, governamentais ou sem fins lucrativos), preservando os avisos de [LICENSE](LICENSE) e [NOTICE](NOTICE).
+- **Uso comercial:** qualquer uso comercial (incorporação em produtos/serviços pagos, SaaS, distribuição comercial ou dispositivos comerciais) requer uma **licença comercial separada da JRQ Soft** — entre em contato via [github.com/jrqsoft](https://github.com/jrqsoft).
+- **Modelos de terceiros:** pesos pré-treinados baixados separadamente pelo usuário (ex.: Qwen, FLUX.2-klein) permanecem sujeitos às suas respectivas licenças originais.
