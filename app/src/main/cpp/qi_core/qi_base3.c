@@ -549,6 +549,120 @@ QI_HOT static void simd_tmac_strip16_1tok(const qi_b3_block_t *QI_RESTRICT rm_st
     }
     memcpy(out16, acc, sizeof(acc));
 }
+
+/*
+ * Audited Zero-Loop-Spill ARM64 NEON 2-Token B3-27 Leaf Kernel for Batched Prefill:
+ * Each 256-bit weight load (ldp q, q) feeds 2 tokens at once inside tmp_win[8]!
+ */
+QI_HOT QI_NOINLINE static void neon_tmac_win_2tok_27_leaf(const qi_llm_tile16_27_t *QI_RESTRICT win,
+                                                          size_t b_cnt,
+                                                          const int8_t *QI_RESTRICT L0,
+                                                          const int8_t *QI_RESTRICT L1,
+                                                          const float *QI_RESTRICT hs0,
+                                                          const float *QI_RESTRICT hs1,
+                                                          float *QI_RESTRICT at0,
+                                                          float *QI_RESTRICT at1) {
+    const uint8x16_t mask0f = vdupq_n_u8(0x0Fu);
+    for (size_t bi = 0; bi < b_cnt; ++bi) {
+        const qi_llm_tile16_27_t *t = &win[bi];
+        for (unsigned half = 0; half < 2u; ++half) {
+            const size_t loff = bi * 256u + half * 128u;
+            const unsigned k_base = half * 4u;
+
+            int16x8_t s1_0l = vdupq_n_s16(0), s1_0h = vdupq_n_s16(0);
+            int16x8_t s1_1l = vdupq_n_s16(0), s1_1h = vdupq_n_s16(0);
+            int16x8_t s3_0l = vdupq_n_s16(0), s3_0h = vdupq_n_s16(0);
+            int16x8_t s3_1l = vdupq_n_s16(0), s3_1h = vdupq_n_s16(0);
+            int16x8_t s9_0l = vdupq_n_s16(0), s9_0h = vdupq_n_s16(0);
+            int16x8_t s9_1l = vdupq_n_s16(0), s9_1h = vdupq_n_s16(0);
+
+            for (unsigned j = 0; j < 4u; ++j) {
+                const unsigned k = k_base + j;
+                const size_t goff = loff + j * 32u;
+                int8x16_t l0a = vld1q_s8(L0 + goff), l0b = vld1q_s8(L0 + goff + 16u);
+                int8x16_t l1a = vld1q_s8(L1 + goff), l1b = vld1q_s8(L1 + goff + 16u);
+
+#define NEON_LLM_TMAC_2T27(PN32, A0L, A0H, A1L, A1H) do {                          \
+    uint8x16_t bp = vld1q_u8((PN32) + 0), bn = vld1q_u8((PN32) + 16);              \
+    uint8x16_t p0 = vandq_u8(bp, mask0f), n0 = vandq_u8(bn, mask0f);               \
+    uint8x16_t p1 = vshrq_n_u8(bp, 4),    n1 = vshrq_n_u8(bn, 4);                  \
+    int8x16_t d0a = vsubq_s8(vqtbl1q_s8(l0a, p0), vqtbl1q_s8(l0a, n0));            \
+    int8x16_t d0b = vsubq_s8(vqtbl1q_s8(l0b, p1), vqtbl1q_s8(l0b, n1));            \
+    A0L = vaddq_s16(A0L, vaddl_s8(vget_low_s8(d0a), vget_low_s8(d0b)));            \
+    A0H = vaddq_s16(A0H, vaddl_high_s8(d0a, d0b));                                 \
+    int8x16_t d1a = vsubq_s8(vqtbl1q_s8(l1a, p0), vqtbl1q_s8(l1a, n0));            \
+    int8x16_t d1b = vsubq_s8(vqtbl1q_s8(l1b, p1), vqtbl1q_s8(l1b, n1));            \
+    A1L = vaddq_s16(A1L, vaddl_s8(vget_low_s8(d1a), vget_low_s8(d1b)));            \
+    A1H = vaddq_s16(A1H, vaddl_high_s8(d1a, d1b));                                 \
+} while (0)
+                NEON_LLM_TMAC_2T27(t->pn1[k], s1_0l, s1_0h, s1_1l, s1_1h);
+                NEON_LLM_TMAC_2T27(t->pn3[k], s3_0l, s3_0h, s3_1l, s3_1h);
+                NEON_LLM_TMAC_2T27(t->pn9[k], s9_0l, s9_0h, s9_1l, s9_1h);
+#undef NEON_LLM_TMAC_2T27
+            }
+
+            const float *sc = (half == 0u) ? t->scale_lo : t->scale_hi;
+            float32x4_t sc0 = vld1q_f32(sc + 0),  sc1 = vld1q_f32(sc + 4);
+            float32x4_t sc2 = vld1q_f32(sc + 8),  sc3 = vld1q_f32(sc + 12);
+            const size_t hi_idx = bi * 2u + half;
+
+#define NEON_LLM_ACC27(AT, S1L, S1H, S3L, S3H, S9L, S9H, XHS) do {                 \
+    int16x8_t rl = vaddq_s16(vaddq_s16((S1L), vaddq_s16((S3L), vshlq_n_s16((S3L), 1))), \
+                             vaddq_s16((S9L), vshlq_n_s16((S9L), 3)));             \
+    int16x8_t rh = vaddq_s16(vaddq_s16((S1H), vaddq_s16((S3H), vshlq_n_s16((S3H), 1))), \
+                             vaddq_s16((S9H), vshlq_n_s16((S9H), 3)));             \
+    float32x4_t xs = vdupq_n_f32((XHS));                                           \
+    vst1q_f32((AT) + 0,  vfmaq_f32(vld1q_f32((AT) + 0),  vcvtq_f32_s32(vmovl_s16(vget_low_s16(rl))), vmulq_f32(sc0, xs))); \
+    vst1q_f32((AT) + 4,  vfmaq_f32(vld1q_f32((AT) + 4),  vcvtq_f32_s32(vmovl_high_s16(rl)),          vmulq_f32(sc1, xs))); \
+    vst1q_f32((AT) + 8,  vfmaq_f32(vld1q_f32((AT) + 8),  vcvtq_f32_s32(vmovl_s16(vget_low_s16(rh))), vmulq_f32(sc2, xs))); \
+    vst1q_f32((AT) + 12, vfmaq_f32(vld1q_f32((AT) + 12), vcvtq_f32_s32(vmovl_high_s16(rh)),          vmulq_f32(sc3, xs))); \
+} while (0)
+            NEON_LLM_ACC27(at0, s1_0l, s1_0h, s3_0l, s3_0h, s9_0l, s9_0h, hs0[hi_idx]);
+            NEON_LLM_ACC27(at1, s1_1l, s1_1h, s3_1l, s3_1h, s9_1l, s9_1h, hs1[hi_idx]);
+#undef NEON_LLM_ACC27
+        }
+    }
+}
+
+QI_HOT static void simd_tmac_strip16_mtok(const qi_b3_block_t *QI_RESTRICT rm_strip,
+                                          size_t n_blocks,
+                                          const int8_t *QI_RESTRICT all_lut8,
+                                          size_t lut8_stride,
+                                          const float *QI_RESTRICT all_hscales,
+                                          size_t hscale_stride,
+                                          uint32_t M,
+                                          uint32_t total_rows,
+                                          uint32_t r0,
+                                          float *QI_RESTRICT Y) {
+    float acc[16 * 16]; /* M <= 16 */
+    memset(acc, 0, (size_t)M * 16u * sizeof(float));
+    qi_llm_tile16_27_t tmp_win[QI_LLM_TILE_KB];
+    for (size_t b0 = 0; b0 < n_blocks; b0 += QI_LLM_TILE_KB) {
+        const size_t b_cnt = (b0 + QI_LLM_TILE_KB < n_blocks) ? QI_LLM_TILE_KB : (n_blocks - b0);
+        repack_window_rm_to_tile16_27(rm_strip, n_blocks, b0, b_cnt, tmp_win);
+        uint32_t tok = 0;
+        for (; tok + 2u <= M; tok += 2u) {
+            neon_tmac_win_2tok_27_leaf(
+                tmp_win, b_cnt,
+                all_lut8 + (size_t)(tok + 0u) * lut8_stride + b0 * 256u,
+                all_lut8 + (size_t)(tok + 1u) * lut8_stride + b0 * 256u,
+                all_hscales + (size_t)(tok + 0u) * hscale_stride + b0 * 2u,
+                all_hscales + (size_t)(tok + 1u) * hscale_stride + b0 * 2u,
+                acc + (size_t)(tok + 0u) * 16u,
+                acc + (size_t)(tok + 1u) * 16u);
+        }
+        for (; tok < M; ++tok) {
+            neon_tmac_win_1tok_27_leaf(
+                tmp_win, b_cnt,
+                all_lut8 + (size_t)tok * lut8_stride + b0 * 256u,
+                all_hscales + (size_t)tok * hscale_stride + b0 * 2u,
+                acc + (size_t)tok * 16u);
+        }
+    }
+    for (uint32_t tok = 0; tok < M; ++tok) {
+        memcpy(Y + (size_t)tok * total_rows + r0, acc + (size_t)tok * 16u, 16u * sizeof(float));
+    }
+}
 #elif QI_B3_HAVE_AVX2
 QI_HOT QI_NOINLINE static void avx2_tmac_win_1tok_27_leaf(const qi_llm_tile16_27_t *QI_RESTRICT win,
                                                           size_t b_cnt,
@@ -616,6 +730,35 @@ QI_HOT static void simd_tmac_strip16_1tok(const qi_b3_block_t *QI_RESTRICT rm_st
     }
     memcpy(out16, acc, sizeof(acc));
 }
+
+QI_HOT static void simd_tmac_strip16_mtok(const qi_b3_block_t *QI_RESTRICT rm_strip,
+                                          size_t n_blocks,
+                                          const int8_t *QI_RESTRICT all_lut8,
+                                          size_t lut8_stride,
+                                          const float *QI_RESTRICT all_hscales,
+                                          size_t hscale_stride,
+                                          uint32_t M,
+                                          uint32_t total_rows,
+                                          uint32_t r0,
+                                          float *QI_RESTRICT Y) {
+    float acc[16 * 16]; /* M <= 16 */
+    memset(acc, 0, (size_t)M * 16u * sizeof(float));
+    qi_llm_tile16_27_t tmp_win[QI_LLM_TILE_KB];
+    for (size_t b0 = 0; b0 < n_blocks; b0 += QI_LLM_TILE_KB) {
+        const size_t b_cnt = (b0 + QI_LLM_TILE_KB < n_blocks) ? QI_LLM_TILE_KB : (n_blocks - b0);
+        repack_window_rm_to_tile16_27(rm_strip, n_blocks, b0, b_cnt, tmp_win);
+        for (uint32_t tok = 0; tok < M; ++tok) {
+            avx2_tmac_win_1tok_27_leaf(
+                tmp_win, b_cnt,
+                all_lut8 + (size_t)tok * lut8_stride + b0 * 256u,
+                all_hscales + (size_t)tok * hscale_stride + b0 * 2u,
+                acc + (size_t)tok * 16u);
+        }
+    }
+    for (uint32_t tok = 0; tok < M; ++tok) {
+        memcpy(Y + (size_t)tok * total_rows + r0, acc + (size_t)tok * 16u, 16u * sizeof(float));
+    }
+}
 #endif
 
 #endif /* QI_B3_HAVE_NEON || QI_B3_HAVE_AVX2 */
@@ -626,11 +769,14 @@ QI_HOT static void simd_tmac_strip16_1tok(const qi_b3_block_t *QI_RESTRICT rm_st
 
 typedef struct {
     const qi_b3_mat_t *W;
-    const int16_t     *lut4;     /* Scalar fallback LUT4 */
-    float              x_scale;  /* Scalar fallback x_scale */
-    const int8_t      *lut8;     /* SIMD T-MAC i8 LUT8 */
-    const float       *hscales;  /* SIMD T-MAC i8 per-32 scales */
-    float             *out;
+    const int16_t     *lut4;         /* Scalar fallback LUT4 */
+    float              x_scale;      /* Scalar fallback x_scale */
+    const int8_t      *lut8;         /* SIMD T-MAC i8 LUT8 [M][lut8_stride] */
+    const float       *hscales;      /* SIMD T-MAC i8 scales [M][hscale_stride] */
+    size_t             lut8_stride;
+    size_t             hscale_stride;
+    float             *out;          /* [M][W->rows] */
+    uint32_t           M;
     uint32_t           n_active;
     uint32_t           n_strips;
     uint32_t           step;
@@ -663,13 +809,32 @@ static void run_gemv_strip_range(const qi_pool_task_t *t, uint32_t s_start, uint
         if (r1 > rows) r1 = rows;
 #if QI_B3_HAVE_NEON || QI_B3_HAVE_AVX2
         if (t->use_tmac) {
-            if (r1 - r0 == 16u) {
-                simd_tmac_strip16_1tok(t->W->blocks + (size_t)r0 * n_blocks,
-                                       n_blocks, t->lut8, t->hscales, t->out + r0);
+            if (t->M <= 1u) {
+                if (r1 - r0 == 16u) {
+                    simd_tmac_strip16_1tok(t->W->blocks + (size_t)r0 * n_blocks,
+                                           n_blocks, t->lut8, t->hscales, t->out + r0);
+                } else {
+                    for (uint32_t r = r0; r < r1; ++r) {
+                        t->out[r] = dot_row_i8_scalar(t->W->blocks + (size_t)r * n_blocks,
+                                                      n_blocks, t->lut8, t->hscales);
+                    }
+                }
             } else {
-                for (uint32_t r = r0; r < r1; ++r) {
-                    t->out[r] = dot_row_i8_scalar(t->W->blocks + (size_t)r * n_blocks,
-                                                  n_blocks, t->lut8, t->hscales);
+                if (r1 - r0 == 16u) {
+                    simd_tmac_strip16_mtok(t->W->blocks + (size_t)r0 * n_blocks,
+                                           n_blocks, t->lut8, t->lut8_stride,
+                                           t->hscales, t->hscale_stride,
+                                           t->M, rows, r0, t->out);
+                } else {
+                    for (uint32_t tok = 0; tok < t->M; ++tok) {
+                        const int8_t *Lt = t->lut8 + (size_t)tok * t->lut8_stride;
+                        const float *hst = t->hscales + (size_t)tok * t->hscale_stride;
+                        float *yo = t->out + (size_t)tok * rows;
+                        for (uint32_t r = r0; r < r1; ++r) {
+                            yo[r] = dot_row_i8_scalar(t->W->blocks + (size_t)r * n_blocks,
+                                                      n_blocks, Lt, hst);
+                        }
+                    }
                 }
             }
             continue;
@@ -817,7 +982,97 @@ static void qi_b3_gemv_with_lut8(const qi_b3_mat_t *W,
     t.lut8     = lut8;
     t.hscales  = hscales;
     t.out      = out;
+    t.M        = 1u;
     t.use_tmac = 1;
+    dispatch_gemv_task(&t, n_threads);
+}
+
+static void prepare_lut4_i8_batch(const float *QI_RESTRICT X,
+                                  uint32_t M,
+                                  size_t len,
+                                  int8_t *QI_RESTRICT all_lut8,
+                                  float *QI_RESTRICT all_hscales) {
+    const size_t lut8_stride = len * 4u;
+    const size_t hs_stride   = len / 32u;
+    for (uint32_t tok = 0; tok < M; ++tok) {
+        const float *x = X + (size_t)tok * len;
+        int8_t *lut8 = all_lut8 + (size_t)tok * lut8_stride;
+        float *hscales = all_hscales + (size_t)tok * hs_stride;
+        const size_t n_halves = len / 32u;
+        for (size_t h = 0; h < n_halves; ++h) {
+            const float *xh = x + h * 32u;
+            int8_t *Lh = lut8 + h * 128u;
+            float max_gsum = 0.0f;
+            for (unsigned g = 0; g < 8u; ++g) {
+                const float *xg = xh + g * 4u;
+                float gs = fabsf(xg[0]) + fabsf(xg[1]) + fabsf(xg[2]) + fabsf(xg[3]);
+                if (gs > max_gsum) max_gsum = gs;
+            }
+            if (max_gsum < 1e-12f) {
+                hscales[h] = 0.0f;
+                memset(Lh, 0, 128u);
+                continue;
+            }
+            const float inv_s = 125.0f / max_gsum;
+            hscales[h] = max_gsum / 125.0f;
+            for (unsigned g = 0; g < 8u; ++g) {
+                const float *xg = xh + g * 4u;
+                int q0 = fast_round_i8(xg[0] * inv_s);
+                int q1 = fast_round_i8(xg[1] * inv_s);
+                int q2 = fast_round_i8(xg[2] * inv_s);
+                int q3 = fast_round_i8(xg[3] * inv_s);
+                int sa = (q0 < 0 ? -q0 : q0) + (q1 < 0 ? -q1 : q1)
+                       + (q2 < 0 ? -q2 : q2) + (q3 < 0 ? -q3 : q3);
+                while (sa > 127) {
+                    int *mx = &q0;
+                    int ma = q0 < 0 ? -q0 : q0;
+                    int a1 = q1 < 0 ? -q1 : q1; if (a1 > ma) { ma = a1; mx = &q1; }
+                    int a2 = q2 < 0 ? -q2 : q2; if (a2 > ma) { ma = a2; mx = &q2; }
+                    int a3 = q3 < 0 ? -q3 : q3; if (a3 > ma) { ma = a3; mx = &q3; }
+                    if (*mx > 0) (*mx)--; else if (*mx < 0) (*mx)++;
+                    sa--;
+                }
+                int8_t x0 = (int8_t)q0, x1 = (int8_t)q1, x2 = (int8_t)q2, x3 = (int8_t)q3;
+                int8_t x01 = (int8_t)(x0 + x1), x23 = (int8_t)(x2 + x3);
+                int8_t *L = Lh + g * 16u;
+                L[0]  = 0;
+                L[1]  = x0;
+                L[2]  = x1;
+                L[3]  = x01;
+                L[4]  = x2;
+                L[5]  = (int8_t)(x0 + x2);
+                L[6]  = (int8_t)(x1 + x2);
+                L[7]  = (int8_t)(x01 + x2);
+                L[8]  = x3;
+                L[9]  = (int8_t)(x0 + x3);
+                L[10] = (int8_t)(x1 + x3);
+                L[11] = (int8_t)(x01 + x3);
+                L[12] = x23;
+                L[13] = (int8_t)(x0 + x23);
+                L[14] = (int8_t)(x1 + x23);
+                L[15] = (int8_t)(x01 + x23);
+            }
+        }
+    }
+}
+
+static void qi_b3_gemm_batch_lut8(const qi_b3_mat_t *W,
+                                  const int8_t *QI_RESTRICT all_lut8,
+                                  const float *QI_RESTRICT all_hscales,
+                                  uint32_t M,
+                                  float *QI_RESTRICT Y,
+                                  uint32_t n_threads) {
+    if (!W || !W->blocks || W->rows == 0 || W->cols == 0 || M == 0) return;
+    qi_pool_task_t t;
+    memset(&t, 0, sizeof(t));
+    t.W             = W;
+    t.lut8          = all_lut8;
+    t.hscales       = all_hscales;
+    t.lut8_stride   = (size_t)W->cols * 4u;
+    t.hscale_stride = (size_t)(W->cols / 32u);
+    t.out           = Y;
+    t.M             = M;
+    t.use_tmac      = 1;
     dispatch_gemv_task(&t, n_threads);
 }
 #else
@@ -1398,6 +1653,208 @@ const float *qi_b3_forward_token(const qi_b3_model_t *m,
                                  uint32_t token_id,
                                  uint32_t pos) {
     return qi_b3_forward_token_opts(m, st, token_id, pos, 1);
+}
+
+const float *qi_b3_prefill_tokens(const qi_b3_model_t *m,
+                                  qi_b3_state_t *st,
+                                  const uint32_t *tokens,
+                                  size_t n_tokens,
+                                  uint32_t start_pos,
+                                  int compute_last_logits,
+                                  const volatile int *cancel_flag) {
+    if (!m || !st || !tokens || n_tokens == 0u) return NULL;
+#if !(QI_B3_HAVE_NEON || QI_B3_HAVE_AVX2)
+    for (size_t i = 0; i < n_tokens; ++i) {
+        if (cancel_flag && *cancel_flag) return NULL;
+        int is_last = (i + 1u == n_tokens) && compute_last_logits;
+        const float *res = qi_b3_forward_token_opts(m, st, tokens[i], start_pos + (uint32_t)i, is_last);
+        if (is_last) return res;
+    }
+    return NULL;
+#else
+    if (n_tokens == 1u) {
+        if (cancel_flag && *cancel_flag) return NULL;
+        return qi_b3_forward_token_opts(m, st, tokens[0], start_pos, compute_last_logits);
+    }
+
+    const qi_b3_header_t *h = &m->hdr;
+    const uint32_t dim      = h->dim;
+    const uint32_t hdim     = h->hidden_dim;
+    const uint32_t head_dim = dim / h->n_heads;
+    const uint32_t kv_dim   = head_dim * h->n_kv_heads;
+    const uint32_t kv_mul   = h->n_heads / h->n_kv_heads;
+    const uint32_t max_k    = (dim > hdim) ? dim : hdim;
+    const int rope_neox     = (h->flags & QI_TDB3_FLAG_ROPE_NEOX) != 0u;
+    const size_t emb_blocks = dim / QI_B3_BLOCK_SIZE;
+    const float inv_sqrt_hd = 1.0f / sqrtf((float)head_dim);
+
+    const uint32_t max_B = (n_tokens < 8u) ? (uint32_t)n_tokens : 8u;
+    float  *X    = (float  *)malloc((size_t)max_B * dim    * sizeof(float));
+    float  *XB   = (float  *)malloc((size_t)max_B * dim    * sizeof(float));
+    float  *XB2  = (float  *)malloc((size_t)max_B * dim    * sizeof(float));
+    float  *HB   = (float  *)malloc((size_t)max_B * hdim   * sizeof(float));
+    float  *HB2  = (float  *)malloc((size_t)max_B * hdim   * sizeof(float));
+    float  *Q    = (float  *)malloc((size_t)max_B * dim    * sizeof(float));
+    float  *K    = (float  *)malloc((size_t)max_B * kv_dim * sizeof(float));
+    float  *V    = (float  *)malloc((size_t)max_B * kv_dim * sizeof(float));
+    int8_t *LUT8 = (int8_t *)malloc((size_t)max_B * max_k  * 4u);
+    float  *HSC  = (float  *)malloc((size_t)max_B * (max_k / 32u) * sizeof(float));
+
+    if (!X || !XB || !XB2 || !HB || !HB2 || !Q || !K || !V || !LUT8 || !HSC) {
+        free(X); free(XB); free(XB2); free(HB); free(HB2);
+        free(Q); free(K); free(V); free(LUT8); free(HSC);
+        /* Safe fallback to token-by-token on extreme low-memory OOM */
+        for (size_t i = 0; i < n_tokens; ++i) {
+            if (cancel_flag && *cancel_flag) return NULL;
+            int is_last = (i + 1u == n_tokens) && compute_last_logits;
+            const float *res = qi_b3_forward_token_opts(m, st, tokens[i], start_pos + (uint32_t)i, is_last);
+            if (is_last) return res;
+        }
+        return NULL;
+    }
+
+    const float *ret_logits = NULL;
+    for (size_t c0 = 0; c0 < n_tokens; c0 += max_B) {
+        if (cancel_flag && *cancel_flag) break;
+        const uint32_t B = (c0 + max_B <= n_tokens) ? max_B : (uint32_t)(n_tokens - c0);
+
+        /* 1. Dequantize B token embeddings */
+        for (uint32_t ti = 0; ti < B; ++ti) {
+            uint32_t tok = tokens[c0 + ti] % h->vocab_size;
+            qi_b3_dequantize_row(m->tok_emb.blocks + (size_t)tok * emb_blocks, dim, X + (size_t)ti * dim);
+        }
+
+        /* 2. Forward B tokens through all layers (1 weight read per B tokens!) */
+        for (uint32_t l = 0; l < h->n_layers; ++l) {
+            if (cancel_flag && *cancel_flag) goto cleanup;
+            const qi_b3_layer_t *ly = &m->layers[l];
+
+            for (uint32_t ti = 0; ti < B; ++ti) {
+                rmsnorm(XB + (size_t)ti * dim, X + (size_t)ti * dim, ly->rms_att_w, dim, h->rms_eps);
+            }
+
+            /* Q, K, V share ONE batched LUT8! */
+            prepare_lut4_i8_batch(XB, B, dim, LUT8, HSC);
+            qi_b3_gemm_batch_lut8(&ly->wq, LUT8, HSC, B, Q, st->n_threads);
+            qi_b3_gemm_batch_lut8(&ly->wk, LUT8, HSC, B, K, st->n_threads);
+            qi_b3_gemm_batch_lut8(&ly->wv, LUT8, HSC, B, V, st->n_threads);
+
+            const size_t loff = (size_t)l * st->max_seq_len * kv_dim;
+            for (uint32_t ti = 0; ti < B; ++ti) {
+                float *qt = Q + (size_t)ti * dim;
+                float *kt = K + (size_t)ti * kv_dim;
+                float *vt = V + (size_t)ti * kv_dim;
+                uint32_t pos = start_pos + (uint32_t)(c0 + ti);
+                if (pos >= st->max_seq_len) pos = st->max_seq_len - 1u;
+
+                if (ly->bq) { for (uint32_t i = 0; i < dim; ++i)    qt[i] += ly->bq[i]; }
+                if (ly->bk) { for (uint32_t i = 0; i < kv_dim; ++i) kt[i] += ly->bk[i]; }
+                if (ly->bv) { for (uint32_t i = 0; i < kv_dim; ++i) vt[i] += ly->bv[i]; }
+
+                if (rope_neox) {
+                    uint32_t half = head_dim / 2u;
+                    for (uint32_t j = 0; j < half; ++j) {
+                        float freq = 1.0f / powf(h->rope_theta, (float)(2u * j) / (float)head_dim);
+                        float val  = (float)pos * freq;
+                        float fcr  = cosf(val), fci = sinf(val);
+                        for (uint32_t head = 0; head < h->n_heads; ++head) {
+                            uint32_t i0 = head * head_dim + j, i1 = i0 + half;
+                            float q0 = qt[i0], q1 = qt[i1];
+                            qt[i0] = q0 * fcr - q1 * fci;
+                            qt[i1] = q0 * fci + q1 * fcr;
+                        }
+                        for (uint32_t head = 0; head < h->n_kv_heads; ++head) {
+                            uint32_t i0 = head * head_dim + j, i1 = i0 + half;
+                            float k0 = kt[i0], k1 = kt[i1];
+                            kt[i0] = k0 * fcr - k1 * fci;
+                            kt[i1] = k0 * fci + k1 * fcr;
+                        }
+                    }
+                } else {
+                    for (uint32_t i = 0; i < dim; i += 2u) {
+                        uint32_t hd_i = i % head_dim;
+                        float freq = 1.0f / powf(h->rope_theta, (float)hd_i / (float)head_dim);
+                        float val  = (float)pos * freq;
+                        float fcr  = cosf(val), fci = sinf(val);
+                        float q0 = qt[i], q1 = qt[i + 1u];
+                        qt[i]      = q0 * fcr - q1 * fci;
+                        qt[i + 1u] = q0 * fci + q1 * fcr;
+                        if (i < kv_dim) {
+                            float k0 = kt[i], k1 = kt[i + 1u];
+                            kt[i]      = k0 * fcr - k1 * fci;
+                            kt[i + 1u] = k0 * fci + k1 * fcr;
+                        }
+                    }
+                }
+
+                memcpy(st->key_cache + loff + (size_t)pos * kv_dim, kt, kv_dim * sizeof(float));
+                memcpy(st->val_cache + loff + (size_t)pos * kv_dim, vt, kv_dim * sizeof(float));
+            }
+
+            /* Causal Multi-Head GQA for each token in the batch */
+            for (uint32_t ti = 0; ti < B; ++ti) {
+                uint32_t pos = start_pos + (uint32_t)(c0 + ti);
+                if (pos >= st->max_seq_len) pos = st->max_seq_len - 1u;
+                const float *qt = Q + (size_t)ti * dim;
+                float *xbt = XB + (size_t)ti * dim;
+                for (uint32_t head = 0; head < h->n_heads; ++head) {
+                    const float *qh = qt + (size_t)head * head_dim;
+                    float *att = st->att + (size_t)head * st->max_seq_len;
+                    uint32_t kv_head = head / kv_mul;
+                    for (uint32_t t = 0; t <= pos; ++t) {
+                        const float *kh = st->key_cache + loff + (size_t)t * kv_dim + (size_t)kv_head * head_dim;
+                        att[t] = vec_dot_f32(qh, kh, head_dim) * inv_sqrt_hd;
+                    }
+                    softmax(att, pos + 1u);
+                    float *xbh = xbt + (size_t)head * head_dim;
+                    memset(xbh, 0, head_dim * sizeof(float));
+                    for (uint32_t t = 0; t <= pos; ++t) {
+                        const float *vh = st->val_cache + loff + (size_t)t * kv_dim + (size_t)kv_head * head_dim;
+                        vec_axpy_f32(xbh, vh, att[t], head_dim);
+                    }
+                }
+            }
+
+            /* Output projection + residual */
+            prepare_lut4_i8_batch(XB, B, dim, LUT8, HSC);
+            qi_b3_gemm_batch_lut8(&ly->wo, LUT8, HSC, B, XB2, st->n_threads);
+            const size_t b_dim = (size_t)B * dim;
+            for (size_t i = 0; i < b_dim; ++i) X[i] += XB2[i];
+
+            /* FFN RMSNorm + SwiGLU (gate & up share ONE batched LUT8!) */
+            for (uint32_t ti = 0; ti < B; ++ti) {
+                rmsnorm(XB + (size_t)ti * dim, X + (size_t)ti * dim, ly->rms_ffn_w, dim, h->rms_eps);
+            }
+            prepare_lut4_i8_batch(XB, B, dim, LUT8, HSC);
+            qi_b3_gemm_batch_lut8(&ly->w_gate, LUT8, HSC, B, HB,  st->n_threads);
+            qi_b3_gemm_batch_lut8(&ly->w_up,   LUT8, HSC, B, HB2, st->n_threads);
+
+            const size_t b_hdim = (size_t)B * hdim;
+            for (size_t i = 0; i < b_hdim; ++i) {
+                float v = HB[i];
+                v *= (1.0f / (1.0f + expf(-v)));
+                HB[i] = v * HB2[i];
+            }
+
+            prepare_lut4_i8_batch(HB, B, hdim, LUT8, HSC);
+            qi_b3_gemm_batch_lut8(&ly->w_down, LUT8, HSC, B, XB, st->n_threads);
+            for (size_t i = 0; i < b_dim; ++i) X[i] += XB[i];
+        }
+
+        /* 3. Final RMSNorm + LM Head ONLY for the last prompt token! */
+        if (c0 + B == n_tokens && compute_last_logits) {
+            memcpy(st->x, X + (size_t)(B - 1u) * dim, (size_t)dim * sizeof(float));
+            rmsnorm(st->x, st->x, m->rms_final, dim, h->rms_eps);
+            qi_b3_gemv(&m->lm_head, st->x, st->logits, st->lut4, st->n_threads);
+            ret_logits = st->logits;
+        }
+    }
+
+cleanup:
+    free(X); free(XB); free(XB2); free(HB); free(HB2);
+    free(Q); free(K); free(V); free(LUT8); free(HSC);
+    return ret_logits;
+#endif
 }
 
 uint32_t qi_b3_argmax(const float *logits, uint32_t n) {

@@ -433,8 +433,9 @@ class QiOverlayService : Service(), QiEngine.Listener {
                     mainHandler.removeCallbacks(longPressRunnable)
                     dismissView?.visibility = View.GONE
 
-                    if (!moved && !longPressTriggered && event.action == MotionEvent.ACTION_UP) {
-                        if (isPanelOpen) closePanel() else openPanel(startVoice = false)
+                    if (!moved && !longPressTriggered && event.actionMasked == MotionEvent.ACTION_UP) {
+                        val actuallyOpen = isPanelOpen && panelView?.visibility == View.VISIBLE
+                        if (actuallyOpen) closePanel() else openPanel(startVoice = false)
                     } else if (moved) {
                         if (isOverDismissZone(event.rawX, event.rawY)) {
                             stopSelf()
@@ -445,6 +446,14 @@ class QiOverlayService : Service(), QiEngine.Listener {
                     true
                 }
                 else -> false
+            }
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            view.addOnLayoutChangeListener { v, _, _, _, _, _, _, _, _ ->
+                if (v.width > 0 && v.height > 0) {
+                    v.systemGestureExclusionRects = listOf(android.graphics.Rect(0, 0, v.width, v.height))
+                }
             }
         }
 
@@ -489,6 +498,11 @@ class QiOverlayService : Service(), QiEngine.Listener {
         if (panelView == null) {
             createPanelView()
         }
+        panelParams?.let { p ->
+            p.flags = WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
+            updateViewSafe(panelView, p)
+        }
         panelView?.visibility = View.VISIBLE
         bubbleView?.visibility = View.GONE
         isPanelOpen = true
@@ -503,6 +517,11 @@ class QiOverlayService : Service(), QiEngine.Listener {
     private fun closePanel() {
         stopVoiceListening()
         panelView?.visibility = View.GONE
+        panelParams?.let { p ->
+            p.flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+            updateViewSafe(panelView, p)
+        }
         bubbleView?.visibility = View.VISIBLE
         isPanelOpen = false
     }

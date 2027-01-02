@@ -424,7 +424,7 @@ class QiEngine private constructor(private val appContext: Context) {
                                 "Para cálculos use [[CALC: expressao]]."
                         )
                         if (flashHints.isNotEmpty()) {
-                            append("\nMemória Flash confirmada:\n")
+                            append("\nMemória Flash (use APENAS se responder exatamente à pergunta; senão ignore e nunca copie prefixos P: ou R:):\n")
                             append(flashHints.take(500))
                         }
                     }
@@ -616,7 +616,7 @@ class QiEngine private constructor(private val appContext: Context) {
                         "Seja sempre educado e seguro para toda a família."
                 )
                 if (flashHints.isNotEmpty()) {
-                    append("\n\nMemória permanente confirmada do usuário (use estes fatos se forem relevantes para a pergunta):\n")
+                    append("\n\nMemória permanente confirmada do usuário (use APENAS se responder exatamente à pergunta; caso contrário ignore e nunca copie prefixos P: ou R:):\n")
                     append(flashHints)
                 }
             }

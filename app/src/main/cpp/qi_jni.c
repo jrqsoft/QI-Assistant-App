@@ -1142,10 +1142,49 @@ static size_t trim_utf8_len(const char *s, size_t len) {
 }
 
 /*
+ * Generic question/verb opcodes ignored when measuring topic overlap for Flash -> LLM RAG.
+ * Prevents lessons like "como voce funciona" or "como funciona printf" from matching
+ * unrelated questions solely on "funciona", "explicar", "serve", "fazer", etc.
+ */
+static uint64_t g_rag_generic_ops[64];
+static size_t   g_rag_generic_count = 0;
+static int      g_rag_generic_ready = 0;
+
+static void ensure_rag_generic_ops(void) {
+    if (g_rag_generic_ready) return;
+    static const char *const kGenericWords[] = {
+        "funciona", "funcionam", "funcionar", "serve", "servem", "servir",
+        "explica", "explicar", "explique", "significa", "significam",
+        "fazer", "faz", "fazem", "usar", "usa", "usam", "usado",
+        "voce", "qual", "quais", "como", "onde", "quando", "porque", "quem",
+        "melhor", "pior", "maior", "menor", "diferenca", "exemplo", "exemplos",
+        "tipo", "tipos", "coisa", "sobre", "diga", "fala", "fale",
+        "mostra", "mostre", "quero", "saber", "entender", "oque", "isto", "isso"
+    };
+    size_t n = 0;
+    for (size_t i = 0; i < sizeof(kGenericWords) / sizeof(kGenericWords[0]) && n < 64u; ++i) {
+        qi_prompt_sig_t ws;
+        qi_prompt_analyze(&g_prompt_tbl, (const uint8_t *)kGenericWords[i], strlen(kGenericWords[i]), &ws);
+        if (ws.word_op_count > 0u) {
+            g_rag_generic_ops[n++] = ws.word_ops[0];
+        }
+    }
+    g_rag_generic_count = n;
+    g_rag_generic_ready = 1;
+}
+
+static int is_rag_generic_op(uint64_t op) {
+    for (size_t i = 0; i < g_rag_generic_count; ++i) {
+        if (g_rag_generic_ops[i] == op) return 1;
+    }
+    return 0;
+}
+
+/*
  * Ponte Flash -> Cabeça Pensante (RAG instantâneo em C11):
  * Busca até maxResults (1..5) lições CERTA relacionadas no segmento ativo .tdbl
- * usando sobreposição de word_ops[] (já sem stopwords), deduplicando por seq_op64
- * (mantendo sempre a versão mais recente ensinada) para injetar como contexto no Qwen/Loyal.
+ * usando sobreposição de termos reais de assunto (filtrando verbos genéricos),
+ * deduplicando por seq_op64 (mantendo sempre a versão mais recente ensinada).
  */
 JNIEXPORT jstring JNICALL
 Java_com_jrqsoft_qi_QiEngine_nativeFindContextHints(JNIEnv *env,
@@ -1170,6 +1209,16 @@ Java_com_jrqsoft_qi_QiEngine_nativeFindContextHints(JNIEnv *env,
     qi_prompt_sig_t qsig;
     qi_prompt_analyze(&g_prompt_tbl, (const uint8_t *)canon_buf, canon_len, &qsig);
     if (qsig.word_op_count == 0) return new_jstring_utf8(env, "", 0);
+
+    ensure_rag_generic_ops();
+    uint64_t q_topic_ops[QI_MAX_INDEX_WORDS];
+    uint32_t q_topic_n = 0;
+    for (uint32_t i = 0; i < qsig.word_op_count; ++i) {
+        if (!is_rag_generic_op(qsig.word_ops[i])) {
+            q_topic_ops[q_topic_n++] = qsig.word_ops[i];
+        }
+    }
+    if (q_topic_n == 0u) return new_jstring_utf8(env, "", 0);
 
     pthread_mutex_lock(&g_vault_lock);
     if (!g_vault || g_vault_dir[0] == '\0') {
@@ -1219,17 +1268,27 @@ Java_com_jrqsoft_qi_QiEngine_nativeFindContextHints(JNIEnv *env,
             rh.prompt_len > 0 && rh.response_len > 0 && rh.word_op_count > 0) {
             uint64_t rec_ops[QI_MAX_INDEX_WORDS];
             if (pread(fd, rec_ops, (size_t)wbytes, (off_t)(off + sizeof(rh))) == (ssize_t)wbytes) {
-                qi_prompt_sig_t rsig;
-                memset(&rsig, 0, sizeof(rsig));
-                rsig.word_op_count = rh.word_op_count;
-                memcpy(rsig.word_ops, rec_ops, (size_t)wbytes);
-
-                uint32_t overlap = qi_prompt_word_overlap(&qsig, &rsig);
-                if (overlap > 0) {
-                    uint32_t q_cov = (overlap * 100u) / qsig.word_op_count;
-                    uint32_t r_cov = (overlap * 100u) / rsig.word_op_count;
-                    if (overlap >= 2u || q_cov >= 25u || r_cov >= 25u) {
-                        uint32_t score = overlap * 300u + q_cov + r_cov;
+                uint32_t r_topic_n = 0;
+                uint32_t topic_overlap = 0;
+                for (uint32_t j = 0; j < rh.word_op_count; ++j) {
+                    uint64_t rop = rec_ops[j];
+                    if (is_rag_generic_op(rop)) continue;
+                    r_topic_n++;
+                    for (uint32_t i = 0; i < q_topic_n; ++i) {
+                        if (q_topic_ops[i] == rop) {
+                            topic_overlap++;
+                            break;
+                        }
+                    }
+                }
+                if (topic_overlap > 0u && r_topic_n > 0u) {
+                    uint32_t q_cov = (topic_overlap * 100u) / q_topic_n;
+                    uint32_t r_cov = (topic_overlap * 100u) / r_topic_n;
+                    int topic_match = (topic_overlap >= 2u) ||
+                                      (topic_overlap == 1u && r_topic_n == 1u) ||
+                                      (topic_overlap == 1u && q_topic_n == 1u && r_topic_n <= 2u);
+                    if (topic_match) {
+                        uint32_t score = topic_overlap * 300u + q_cov + r_cov;
                         if (rh.bag_op64 == qsig.bag_op64 && qsig.bag_op64 != 0) {
                             score += 1000u;
                         }
@@ -1818,16 +1877,13 @@ Java_com_jrqsoft_qi_QiEngine_nativeGenerateBase3(JNIEnv *env,
         return new_jstring_utf8(env, "", 0);
     }
 
-    /* Fast prefill (skip LM head on all tokens except the last prompt token!) */
-    for (size_t i = 0; i + 1u < n_prompt && !g_b3_cancel; ++i) {
-        (void)qi_b3_forward_token_opts(&g_b3_model, &g_b3_state, prompt_ids[i], (uint32_t)i, 0);
-    }
-    if (g_b3_cancel) {
+    /* Batched multi-token prefill (8 tokens per weight read, LM head ONLY on last token!) */
+    const float *prefill_logits = qi_b3_prefill_tokens(
+        &g_b3_model, &g_b3_state, prompt_ids, n_prompt, 0u, 1, &g_b3_cancel);
+    if (g_b3_cancel || !prefill_logits) {
         pthread_mutex_unlock(&g_b3_lock);
         return new_jstring_utf8(env, "", 0);
     }
-    (void)qi_b3_forward_token_opts(&g_b3_model, &g_b3_state,
-                                   prompt_ids[n_prompt - 1u], (uint32_t)(n_prompt - 1u), 1);
 
     uint32_t recent[64];
     size_t n_recent = 0;

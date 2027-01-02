@@ -12,8 +12,8 @@ android {
         applicationId = "com.jrqsoft.qi"
         minSdk = 26
         targetSdk = 35
-        versionCode = 23
-        versionName = "0.2.17"
+        versionCode = 24
+        versionName = "0.2.18"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "x86_64")
