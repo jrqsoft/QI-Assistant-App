@@ -6,8 +6,8 @@ QI Assistant App (Android) is licensed under the PolyForm Noncommercial License 
 https://polyformproject.org/licenses/noncommercial/1.0.0
 
 Commercial use (including embedding, SaaS, commercial distribution, or commercial
-products/services) requires a separate commercial license from JRQ Soft
-(https://github.com/jrqsoft).
+products/services) requires a separate commercial license from JRQ Soft:
+jrqsoft@gmail.com (https://github.com/jrqsoft).
 
 Third-party pretrained model weights downloaded separately by the user (e.g. Qwen,
 FLUX.2-klein) remain subject to their respective upstream licenses.
